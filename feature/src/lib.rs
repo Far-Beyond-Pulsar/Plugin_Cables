@@ -5,11 +5,13 @@
 //! cable's appearance in the packed definition rows. Vertex generation is
 //! GPU work; pairing is the cable producer's.
 
-use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+use helio_feature_api::{Feature, FeatureRegistrar, pass_node};
 use helio_frame_api::{FrameNode, Phase};
 
 mod render;
+mod settings;
 pub use render::CableRenderPass;
+pub use settings::{CABLES, CableSettings};
 
 /// Cable rendering and simulation feature.
 pub struct CablesFeature;
@@ -29,10 +31,16 @@ impl Feature for CablesFeature {
                 "Passes: Overlays",
                 "GPU-driven cable strands.",
                 |build| {
+                    let settings = build
+                        .env
+                        .setting::<CableSettings>()
+                        .copied()
+                        .unwrap_or_default();
                     build.graph.add_pass(Box::new(CableRenderPass::new(
                         build.env.device,
                         helio_mats::MaterialBindingConfig::for_device(build.env.device),
                         build.env.scene_format(),
+                        settings,
                     )));
                     Ok(())
                 },

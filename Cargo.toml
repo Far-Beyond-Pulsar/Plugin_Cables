@@ -23,6 +23,8 @@ cables_feature = { workspace = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
 helio_component = { workspace = true }
 pulsar_settings = { workspace = true }
+# The renderer config the cable settings go into.
+helio = { workspace = true }
 
 [lints]
 workspace = true

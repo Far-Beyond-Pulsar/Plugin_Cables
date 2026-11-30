@@ -3,17 +3,14 @@ use std::sync::Arc;
 use cables_api::{CABLE_DEFINITIONS, CABLE_SPANS, CableSpans, MAX_BUNDLE_LANES};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 
-const SEGMENTS: u32 = 32;
-const TUBE_SIDES: u32 = 12;
-const RIBBON_VERTICES: u32 = SEGMENTS * 6;
-const TUBE_VERTICES: u32 = SEGMENTS * TUBE_SIDES * 6;
+use crate::CableSettings;
+
 /// Definition rows the draw searches (the join's packed capacity).
 const MAX_DEFINITIONS: u32 = 256;
-/// Instances a list starts with, and the most it grows to: a pair with a
-/// bundle adds one instance per lane. Past the cap the rest are dropped and
-/// reported once.
+/// Instances a list starts with; it grows to the host's most
+/// ([`CableSettings::max_strands`]): a pair with a bundle adds one instance
+/// per lane. Past that the rest are dropped and reported once.
 const MIN_INSTANCES: usize = 256;
-const MAX_INSTANCES: usize = 65_536;
 /// Words per instance record: from (3), lane, to (3), id.
 const INSTANCE_WORDS: u32 = 8;
 
@@ -71,8 +68,14 @@ fn instance(from: [f32; 3], to: [f32; 3], lane: u32, id: u32) -> Instance {
 }
 
 /// The WGSL the shader shares with this file, generated from the Rust
-/// constants so the two languages cannot drift.
-fn common_wgsl() -> String {
+/// constants and `settings`
+/// so the two languages cannot drift.
+fn common_wgsl(settings: CableSettings) -> String {
+    let CableSettings {
+        segments,
+        tube_sides,
+        ..
+    } = settings;
     format!(
         "struct CableUniforms {{\n\
          definition_count: u32, frame: u32, flags: u32, ribbon_count: u32,\n\
@@ -84,8 +87,8 @@ fn common_wgsl() -> String {
          const DEFINITION_WORDS: u32 = {}u;\n\
          const INSTANCE_WORDS: u32 = {INSTANCE_WORDS}u;\n\
          const BUNDLE_LANES: u32 = {MAX_BUNDLE_LANES}u;\n\
-         const SEGMENTS: u32 = {SEGMENTS}u;\n\
-         const TUBE_SIDES: u32 = {TUBE_SIDES}u;\n\
+         const SEGMENTS: u32 = {segments}u;\n\
+         const TUBE_SIDES: u32 = {tube_sides}u;\n\
          const TAU: f32 = 6.283185307179586;\n\
          fn fword(word: u32) -> f32 {{ return bitcast<f32>(word); }}\n",
         std::mem::size_of::<cables_api::CableDefinitionRow>() / 4,
@@ -193,6 +196,7 @@ pub struct CableRenderPass {
     tubes: InstanceList,
     /// The spans the lists were last built from.
     uploaded: Option<Arc<CableSpans>>,
+    settings: CableSettings,
     overflow_reported: bool,
     ribbon_count: u32,
     tube_count: u32,
@@ -208,6 +212,7 @@ impl CableRenderPass {
         device: &wgpu::Device,
         texture_binding: helio_mats::MaterialBindingConfig,
         color_format: wgpu::TextureFormat,
+        settings: CableSettings,
     ) -> Self {
         // The debug views read the rows and counts in the fragment stage too.
         let v = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
@@ -233,7 +238,7 @@ impl CableRenderPass {
                 label: Some("Cable scene texture table"),
                 entries: &texture_entries,
             });
-        let source = cable_shader_source(texture_binding);
+        let source = cable_shader_source(texture_binding, settings);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("GPU cable vertex generation"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -323,6 +328,7 @@ impl CableRenderPass {
             ribbons: InstanceList::new(device, "Cable ribbon instances", MIN_INSTANCES),
             tubes: InstanceList::new(device, "Cable tube instances", MIN_INSTANCES),
             uploaded: None,
+            settings,
             overflow_reported: false,
             ribbon_count: 0,
             tube_count: 0,
@@ -339,16 +345,17 @@ impl CableRenderPass {
         let mut ribbons: Vec<Instance> = Vec::new();
         let mut tubes: Vec<Instance> = Vec::new();
         let mut dropped = false;
+        let most = self.settings.max_strands;
         for span in &spans.0 {
             if span.tube {
                 for lane in 0..span.lanes.clamp(1, MAX_BUNDLE_LANES) {
-                    if tubes.len() == MAX_INSTANCES {
+                    if tubes.len() >= most {
                         dropped = true;
                         break;
                     }
                     tubes.push(instance(span.from, span.to, lane, span.id));
                 }
-            } else if ribbons.len() < MAX_INSTANCES {
+            } else if ribbons.len() < most {
                 ribbons.push(instance(span.from, span.to, 0, span.id));
             } else {
                 dropped = true;
@@ -356,7 +363,9 @@ impl CableRenderPass {
         }
         if dropped && !self.overflow_reported {
             self.overflow_reported = true;
-            tracing::warn!("cables: more than {MAX_INSTANCES} strands in a list; the rest are not drawn");
+            tracing::warn!(
+                "cables: more than {most} strands in a list; the rest are not drawn"
+            );
         }
         let mut grew = self.ribbons.reserve(ctx.device, ribbons.len());
         grew |= self.tubes.reserve(ctx.device, tubes.len());
@@ -569,11 +578,12 @@ impl RenderPass for CableRenderPass {
         pass.set_bind_group(1, self.texture_bind_group.as_ref().expect("texture group built"), &[]);
         if self.ribbon_count > 0 {
             pass.set_pipeline(&self.ribbon_pipeline);
-            pass.draw(0..RIBBON_VERTICES, 0..self.ribbon_count);
+            pass.draw(0..self.settings.segments * 6, 0..self.ribbon_count);
         }
         if self.tube_count > 0 {
             pass.set_pipeline(&self.tube_pipeline);
-            pass.draw(0..TUBE_VERTICES, 0..self.tube_count);
+            let vertices = self.settings.segments * self.settings.tube_sides * 6;
+            pass.draw(0..vertices, 0..self.tube_count);
         }
         Ok(())
     }
@@ -582,13 +592,16 @@ impl RenderPass for CableRenderPass {
 /// The draw shader as the GPU compiles it, before the texture table's size is
 /// fixed: the shared constants spliced in and the prelude (the one `Camera`)
 /// prepended.
-fn draw_wgsl() -> String {
-    let source = include_str!("cables.wgsl").replace("// @common", &common_wgsl());
+fn draw_wgsl(settings: CableSettings) -> String {
+    let source = include_str!("cables.wgsl").replace("// @common", &common_wgsl(settings));
     helio_core::shader::resolve(&source).into_owned()
 }
 
-fn cable_shader_source(binding: helio_mats::MaterialBindingConfig) -> String {
-    let src = draw_wgsl();
+fn cable_shader_source(
+    binding: helio_mats::MaterialBindingConfig,
+    settings: CableSettings,
+) -> String {
+    let src = draw_wgsl(settings);
     if binding.uses_binding_arrays() {
         src.replace(
             "binding_array<texture_2d<f32>, 256>",
@@ -627,6 +640,13 @@ mod tests {
 
     #[test]
     fn the_draw_shader_validates_as_compiled() {
-        validate(&draw_wgsl());
+        // Every quality's shader.
+        for (segments, tube_sides) in [(16, 6), (24, 8), (32, 12), (48, 16)] {
+            validate(&draw_wgsl(CableSettings {
+                segments,
+                tube_sides,
+                ..CableSettings::default()
+            }));
+        }
     }
 }

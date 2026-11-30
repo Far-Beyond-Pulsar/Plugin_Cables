@@ -10,6 +10,7 @@ cables_api = { workspace = true }
 helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-frame-api = { workspace = true }
+helio-settings = { workspace = true }
 pulsar_scenedb = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 helio-mats = { workspace = true }

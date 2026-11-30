@@ -35,7 +35,12 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(engine_backend::subsystems::render::RenderFeatureRegistration {
         origin: p.origin(),
         features: cables_component::render_features,
-        configure: |config| config,
+        configure: configure_renderer,
+    });
+    // The project's `cables` settings group.
+    p.add(pulsar_settings::project::rendering::SettingsGroupRegistration {
+        origin: p.origin(),
+        group: &cables_feature::CABLES,
     });
     p.add(engine_backend::scene::helio_bridge::SceneRowsRegistration {
         origin: p.origin(),
@@ -60,3 +65,11 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
 // (`cargo build -p <this package> --release --features dll`).
 #[cfg(feature = "dll")]
 plugin_editor_api::export_library_plugin!();
+
+/// The cable pass's settings from the project's `cables` settings.
+fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    config.with_feature(cables_feature::CableSettings::from_settings(
+        &project_settings::resolved(&cables_feature::CABLES),
+    ))
+}
