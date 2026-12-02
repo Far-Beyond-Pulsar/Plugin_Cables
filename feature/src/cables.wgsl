@@ -1,5 +1,7 @@
 enable wgpu_binding_array;
 //!use helio_prelude
+//!use texture_demand
+//!use texture_feedback
 
 @group(0) @binding(0) var<uniform> u: CableUniforms;
 @group(0) @binding(1) var<storage, read> definition_words: array<u32>;
@@ -8,6 +10,13 @@ enable wgpu_binding_array;
 @group(0) @binding(4) var<storage, read> tube_words: array<u32>;
 @group(1) @binding(0) var scene_sampler: sampler;
 @group(1) @binding(1) var scene_textures: binding_array<texture_2d<f32>, 256>;
+// The feedback pass's (`CableRenderPass::feedback`; the drawing program drops
+// these three, `helio_mats::without_texture_demand`): the mip each table slot is
+// read at this frame (`texture_demand.wgsl`), the frame's depth and which texel
+// of each block this frame samples (`texture_feedback.wgsl`).
+@group(1) @binding(2) var<storage, read_write> texture_demand: array<atomic<u32>>;
+@group(1) @binding(3) var texture_feedback_depth: texture_depth_2d;
+@group(1) @binding(4) var<storage, read> texture_feedback: TextureFeedbackParams;
 
 // @common
 
@@ -278,4 +287,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // alpha, a thin cable edge) is cut out, not blended over the depth.
     if (lit.a < 0.5) { discard; }
     return lit;
+}
+
+// The feedback pass's fragment (`CableRenderPass::feedback`): the cable's strand
+// again at a fraction of the resolution, into no target, noting the image it
+// reads (level 0, as `sample_cable_texture` reads it). A cable is opaque scene
+// geometry tested against the scene's depth, so it is visible where it is the
+// frame's nearest surface: the guard (`texture_feedback.wgsl`) compares with the
+// frame's depth, which at the feedback slot does not yet hold the cables
+// (they draw in the overlay phase), so a cable behind another cable still
+// notes. The guard goes first, in uniform control flow (it takes a derivative).
+// A tint under half opaque is cut out whatever the image holds (`fs_main`).
+@fragment
+fn fs_feedback(in: VertexOut) {
+    if !texture_feedback_visible(in.clip) { discard; }
+    if in.texture_index != 0xffffffffu && in.color.a >= 0.5 {
+        texture_demand_note_level(in.texture_index, 0.0);
+    }
 }

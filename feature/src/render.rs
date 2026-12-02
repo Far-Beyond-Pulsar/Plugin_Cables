@@ -181,15 +181,22 @@ fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 /// ([`CABLE_SPANS`]) as camera-facing ribbons and 3D tubes, each looking up
 /// its definition row by ID.
 pub struct CableRenderPass {
+    /// What the pass is for: drawing the cables, or the texture feedback pass
+    /// that re-draws them at a reduced resolution to note which images they
+    /// read ([`Self::feedback`], `helio_mats::feedback`).
+    role: helio_mats::ProgramRole,
     ribbon_pipeline: wgpu::RenderPipeline,
     tube_pipeline: wgpu::RenderPipeline,
-    /// Fullscreen diagnostics view; binds group 0 only.
-    debug_pipeline: wgpu::RenderPipeline,
+    /// Fullscreen diagnostics view; binds group 0 only. The feedback pass has
+    /// none.
+    debug_pipeline: Option<wgpu::RenderPipeline>,
     bind_group_layout: wgpu::BindGroupLayout,
     texture_binding: helio_mats::MaterialBindingConfig,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group: Option<wgpu::BindGroup>,
-    texture_version: Option<u64>,
+    /// What the texture group was built from: the table's version and, for
+    /// the feedback pass, the frame depth it samples.
+    texture_version: Option<(u64, Option<wgpu::TextureView>)>,
     uniforms: wgpu::Buffer,
     fallback_definitions: wgpu::Buffer,
     ribbons: InstanceList,
@@ -214,6 +221,44 @@ impl CableRenderPass {
         color_format: wgpu::TextureFormat,
         settings: CableSettings,
     ) -> Self {
+        Self::build(
+            device,
+            texture_binding,
+            color_format,
+            settings,
+            helio_mats::ProgramRole::Shading,
+        )
+    }
+
+    /// The texture feedback pass of the cables (`helio_mats::feedback`): the
+    /// same strands drawn again, in the frame's `Slot::Feedback`, at a fraction
+    /// of the resolution into no target, with a fragment shader that only
+    /// notes the image each strand reads, where the strand is the frame's
+    /// visible surface. The drawing pass records nothing, so it keeps early
+    /// depth rejection.
+    pub fn feedback(
+        device: &wgpu::Device,
+        texture_binding: helio_mats::MaterialBindingConfig,
+        color_format: wgpu::TextureFormat,
+        settings: CableSettings,
+    ) -> Self {
+        Self::build(
+            device,
+            texture_binding,
+            color_format,
+            settings,
+            helio_mats::ProgramRole::Feedback,
+        )
+    }
+
+    fn build(
+        device: &wgpu::Device,
+        texture_binding: helio_mats::MaterialBindingConfig,
+        color_format: wgpu::TextureFormat,
+        settings: CableSettings,
+        role: helio_mats::ProgramRole,
+    ) -> Self {
+        let feedback = role == helio_mats::ProgramRole::Feedback;
         // The debug views read the rows and counts in the fragment stage too.
         let v = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -233,14 +278,27 @@ impl CableRenderPass {
             0,
             wgpu::ShaderStages::FRAGMENT,
         );
+        // Only the feedback pass records: the drawing pass's group stops at
+        // the table.
+        if feedback {
+            texture_binding.append_feedback_layout_entries(
+                &mut texture_entries,
+                0,
+                wgpu::ShaderStages::FRAGMENT,
+            );
+        }
         let texture_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Cable scene texture table"),
                 entries: &texture_entries,
             });
-        let source = cable_shader_source(texture_binding, settings);
+        let source = cable_shader_source(texture_binding, settings, role);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("GPU cable vertex generation"),
+            label: Some(if feedback {
+                "GPU cable feedback"
+            } else {
+                "GPU cable vertex generation"
+            }),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -253,6 +311,11 @@ impl CableRenderPass {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
+        let color_targets = [Some(wgpu::ColorTargetState {
+            format: color_format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
         let pipeline = |label, layout, vertex_entry, fragment_entry, solid: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -272,27 +335,32 @@ impl CableRenderPass {
                 // and written to it, so meshes occlude them and later passes
                 // (billboards, particles, fog) see them. The diagnostics HUD
                 // neither tests nor writes.
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(solid),
-                    depth_compare: Some(if solid {
-                        helio_core::depth::NEARER_EQUAL
-                    } else {
-                        wgpu::CompareFunction::Always
-                    }),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
+                //
+                // The feedback pass tests nothing and writes nothing: its
+                // guard decides what is visible, and the attachment is the
+                // frame's depth only because a pass needs one.
+                depth_stencil: Some(if feedback {
+                    helio_mats::feedback::depth_stencil_state()
+                } else {
+                    wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(solid),
+                        depth_compare: Some(if solid {
+                            helio_core::depth::NEARER_EQUAL
+                        } else {
+                            wgpu::CompareFunction::Always
+                        }),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }
                 }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(fragment_entry),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    // The feedback pass draws into no target.
+                    targets: if feedback { &[] } else { &color_targets },
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -306,10 +374,14 @@ impl CableRenderPass {
                 mapped_at_creation: false,
             })
         };
+        let fragment = if feedback { "fs_feedback" } else { "fs_main" };
         Self {
-            ribbon_pipeline: pipeline("GPU cable ribbons", &layout, "vs_ribbon", "fs_main", true),
-            tube_pipeline: pipeline("GPU cable tubes", &layout, "vs_tube", "fs_main", true),
-            debug_pipeline: pipeline("Cable diagnostics view", &debug_layout, "vs_debug", "fs_debug", false),
+            role,
+            ribbon_pipeline: pipeline("GPU cable ribbons", &layout, "vs_ribbon", fragment, true),
+            tube_pipeline: pipeline("GPU cable tubes", &layout, "vs_tube", fragment, true),
+            debug_pipeline: (!feedback).then(|| {
+                pipeline("Cable diagnostics view", &debug_layout, "vs_debug", "fs_debug", false)
+            }),
             bind_group_layout,
             texture_binding,
             texture_bind_group_layout,
@@ -385,7 +457,10 @@ impl CableRenderPass {
 
 impl RenderPass for CableRenderPass {
     fn name(&self) -> &'static str {
-        "CableRenderPass"
+        match self.role {
+            helio_mats::ProgramRole::Shading => "CableRenderPass",
+            helio_mats::ProgramRole::Feedback => "CableFeedbackPass",
+        }
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
@@ -394,8 +469,9 @@ impl RenderPass for CableRenderPass {
 
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
         self.rows_live = scene.holds_rows("cable_definition_sources");
-        // A cable debug view runs the pass without rows so it can say so.
-        self.rows_live || is_cable_view(self.debug_mode)
+        // A cable debug view runs the pass without rows so it can say so (the
+        // feedback pass has no debug view).
+        self.rows_live || (self.role == helio_mats::ProgramRole::Shading && is_cable_view(self.debug_mode))
     }
 
     fn set_debug_mode(&mut self, mode: u32) {
@@ -403,7 +479,10 @@ impl RenderPass for CableRenderPass {
     }
 
     fn debug_views(&self) -> &'static [helio_core::DebugViewDescriptor] {
-        DEBUG_VIEWS
+        match self.role {
+            helio_mats::ProgramRole::Shading => DEBUG_VIEWS,
+            helio_mats::ProgramRole::Feedback => &[],
+        }
     }
 
     fn debug_view_category(&self, _debug_mode: u32) -> &'static str {
@@ -411,15 +490,29 @@ impl RenderPass for CableRenderPass {
     }
 
     fn reads(&self) -> &'static [&'static str] {
-        &[helio_frame_api::color::SCENE_COLOR, helio_frame_api::gbuffer::DEPTH]
+        match self.role {
+            helio_mats::ProgramRole::Shading => {
+                &[helio_frame_api::color::SCENE_COLOR, helio_frame_api::gbuffer::DEPTH]
+            }
+            // The frame's depth, final at the feedback slot; no colour.
+            helio_mats::ProgramRole::Feedback => &[helio_frame_api::gbuffer::DEPTH],
+        }
     }
 
     fn writes(&self) -> &'static [&'static str] {
-        &[helio_frame_api::color::SCENE_COLOR, helio_frame_api::gbuffer::DEPTH]
+        match self.role {
+            helio_mats::ProgramRole::Shading => {
+                &[helio_frame_api::color::SCENE_COLOR, helio_frame_api::gbuffer::DEPTH]
+            }
+            // The feedback pass writes nothing the frame holds.
+            helio_mats::ProgramRole::Feedback => &[],
+        }
     }
 
     fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read(helio_frame_api::color::SCENE_COLOR);
+        if self.role == helio_mats::ProgramRole::Shading {
+            builder.read(helio_frame_api::color::SCENE_COLOR);
+        }
         builder.read(helio_mats::MATERIAL_TEXTURES);
         builder.read("cable_definitions");
     }
@@ -431,6 +524,18 @@ impl RenderPass for CableRenderPass {
         resources: &'a helio_core::ResourceRegistry<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        if self.role == helio_mats::ProgramRole::Feedback {
+            // No target: the frame's depth, read-only (the pass samples it as
+            // its guard), is the one attachment a pass needs.
+            return Some(wgpu::RenderPassDescriptor {
+                label: Some("Cable feedback"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(depth)),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
         let scene_color = resources
             .get(helio_core::ResourceKey::new(helio_frame_api::color::SCENE_COLOR))
             .unwrap_or(target);
@@ -511,7 +616,8 @@ impl RenderPass for CableRenderPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let diagnostics = self.debug_mode == CABLE_DIAGNOSTICS_VIEW;
+        let feedback = self.role == helio_mats::ProgramRole::Feedback;
+        let diagnostics = !feedback && self.debug_mode == CABLE_DIAGNOSTICS_VIEW;
         let nothing = self.definition_count == 0 || (self.ribbon_count | self.tube_count) == 0;
         if !diagnostics && nothing {
             return Ok(());
@@ -545,7 +651,11 @@ impl RenderPass for CableRenderPass {
             let mut pass = ctx.render_cmds().ok_or_else(|| {
                 helio_core::Error::ResourceNotFound("cable overlay render pass".into())
             })?;
-            pass.set_pipeline(&self.debug_pipeline);
+            let debug_pipeline = self
+                .debug_pipeline
+                .as_ref()
+                .expect("the drawing pass has the diagnostics pipeline");
+            pass.set_pipeline(debug_pipeline);
             pass.set_bind_group(0, self.bind_group.as_ref().expect("bind group built"), &[]);
             pass.draw(0..3, 0..1);
             return Ok(());
@@ -556,10 +666,15 @@ impl RenderPass for CableRenderPass {
         let Some(textures) = textures else {
             return Ok(());
         };
+        if feedback && !helio_mats::feedback::is_active(textures.feedback_origin) {
+            // Not a frame the feedback pass runs in (`helio_mats::feedback::PERIOD`).
+            return Ok(());
+        }
         let mut pass = ctx.render_cmds().ok_or_else(|| {
             helio_core::Error::ResourceNotFound("cable overlay render pass".into())
         })?;
-        if self.texture_version != Some(textures.version) || self.texture_bind_group.is_none() {
+        let bound = (textures.version, feedback.then(|| ctx.depth.clone()));
+        if self.texture_version.as_ref() != Some(&bound) || self.texture_bind_group.is_none() {
             let mut entries = Vec::new();
             self.texture_binding.append_bind_group_entries(
                 &mut entries,
@@ -567,12 +682,30 @@ impl RenderPass for CableRenderPass {
                 textures.texture_views,
                 textures.sampler,
             );
+            if feedback {
+                // The demand buffer and the guard's inputs: only the feedback
+                // pass records.
+                self.texture_binding.append_feedback_bind_group_entries(
+                    &mut entries,
+                    0,
+                    &textures,
+                    ctx.depth,
+                );
+            }
             self.texture_bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Cable material texture bindings"),
                 layout: &self.texture_bind_group_layout,
                 entries: &entries,
             }));
-            self.texture_version = Some(textures.version);
+            self.texture_version = Some(bound);
+        }
+        if feedback {
+            // A fraction of the frame's resolution, each pixel standing for
+            // one texel of its block this frame (`helio_mats::feedback`).
+            let [x, y, width, height] =
+                helio_mats::feedback::viewport(ctx.width, ctx.height, textures.feedback_origin);
+            pass.set_viewport(x, y, width, height, 0.0, 1.0);
+            helio_mats::feedback::note_drawn(ctx.registry);
         }
         pass.set_bind_group(0, self.bind_group.as_ref().expect("bind group built"), &[]);
         pass.set_bind_group(1, self.texture_bind_group.as_ref().expect("texture group built"), &[]);
@@ -589,19 +722,27 @@ impl RenderPass for CableRenderPass {
     }
 }
 
+
 /// The draw shader as the GPU compiles it, before the texture table's size is
 /// fixed: the shared constants spliced in and the prelude (the one `Camera`)
-/// prepended.
-fn draw_wgsl(settings: CableSettings) -> String {
+/// prepended, for a pass of `role`.
+fn draw_wgsl(settings: CableSettings, role: helio_mats::ProgramRole) -> String {
     let source = include_str!("cables.wgsl").replace("// @common", &common_wgsl(settings));
+    let source = match role {
+        // The drawing pass records nothing (`helio_mats::without_texture_demand`).
+        helio_mats::ProgramRole::Shading => helio_mats::without_texture_demand(&source),
+        helio_mats::ProgramRole::Feedback => helio_mats::inline_texture_demand(&source),
+    };
     helio_core::shader::resolve(&source).into_owned()
 }
 
+/// [`draw_wgsl`] for a device's texture table.
 fn cable_shader_source(
     binding: helio_mats::MaterialBindingConfig,
     settings: CableSettings,
+    role: helio_mats::ProgramRole,
 ) -> String {
-    let src = draw_wgsl(settings);
+    let src = draw_wgsl(settings, role);
     if binding.uses_binding_arrays() {
         src.replace(
             "binding_array<texture_2d<f32>, 256>",
@@ -615,6 +756,7 @@ fn cable_shader_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use helio_mats::{MaterialBindingConfig, MaterialBindingMode, ProgramRole};
 
     fn validate(source: &str) {
         let module = naga::front::wgsl::parse_str(source)
@@ -640,13 +782,30 @@ mod tests {
 
     #[test]
     fn the_draw_shader_validates_as_compiled() {
-        // Every quality's shader.
+        // Every quality's shader, in both roles.
         for (segments, tube_sides) in [(16, 6), (24, 8), (32, 12), (48, 16)] {
-            validate(&draw_wgsl(CableSettings {
-                segments,
-                tube_sides,
-                ..CableSettings::default()
-            }));
+            for role in [ProgramRole::Shading, ProgramRole::Feedback] {
+                validate(&draw_wgsl(
+                    CableSettings {
+                        segments,
+                        tube_sides,
+                        ..CableSettings::default()
+                    },
+                    role,
+                ));
+            }
+        }
+    }
+
+    /// Both roles, for a device with texture binding arrays and for one with
+    /// WebGPU's expanded bindings.
+    #[test]
+    fn both_programs_validate_in_both_tiers() {
+        for mode in [MaterialBindingMode::BindingArray, MaterialBindingMode::Expanded] {
+            let binding = MaterialBindingConfig { mode, max_textures: 4 };
+            for role in [ProgramRole::Shading, ProgramRole::Feedback] {
+                validate(&cable_shader_source(binding, CableSettings::default(), role));
+            }
         }
     }
 }
