@@ -59,6 +59,15 @@ impl Feature for CablesFeature {
                 "Passes: Feedback",
                 "The cable strands again at a fraction of the resolution, noting which images they read (texture streaming's demand) where they are visible. Draws no pixels.",
                 |build| {
+                    let layout = build
+                        .env
+                        .setting::<helio_mats::FeedbackLayout>()
+                        .copied()
+                        .unwrap_or_default();
+                    // Off: no kind registers a feedback pass (`helio_mats::FeedbackLayout`).
+                    if !layout.enabled {
+                        return Ok(());
+                    }
                     let settings = build
                         .env
                         .setting::<CableSettings>()
@@ -69,6 +78,7 @@ impl Feature for CablesFeature {
                         helio_mats::MaterialBindingConfig::for_device(build.env.device),
                         build.env.scene_format(),
                         settings,
+                        layout,
                     )));
                     Ok(())
                 },

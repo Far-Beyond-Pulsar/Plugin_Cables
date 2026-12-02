@@ -1,6 +1,7 @@
 enable wgpu_binding_array;
 //!use helio_prelude
 //!use texture_demand
+//!use scene_texture_table
 //!use texture_feedback
 
 @group(0) @binding(0) var<uniform> u: CableUniforms;
@@ -8,15 +9,13 @@ enable wgpu_binding_array;
 @group(0) @binding(2) var<uniform> camera: Camera;
 @group(0) @binding(3) var<storage, read> ribbon_words: array<u32>;
 @group(0) @binding(4) var<storage, read> tube_words: array<u32>;
-@group(1) @binding(0) var scene_sampler: sampler;
-@group(1) @binding(1) var scene_textures: binding_array<texture_2d<f32>, 256>;
+//!declare scene_texture_table(1, 0)
 // The feedback pass's (`CableRenderPass::feedback`; the drawing program drops
 // these three, `helio_mats::without_texture_demand`): the mip each table slot is
 // read at this frame (`texture_demand.wgsl`), the frame's depth and which texel
 // of each block this frame samples (`texture_feedback.wgsl`).
-@group(1) @binding(2) var<storage, read_write> texture_demand: array<atomic<u32>>;
-@group(1) @binding(3) var texture_feedback_depth: texture_depth_2d;
-@group(1) @binding(4) var<storage, read> texture_feedback: TextureFeedbackParams;
+//!declare texture_demand(1, 0)
+//!declare texture_feedback(1, 0)
 
 // @common
 
@@ -69,7 +68,7 @@ fn find_definition(id: u32) -> u32 {
 }
 
 fn sample_cable_texture(texture_index: u32, uv: vec2<f32>) -> vec4<f32> {
-    return textureSampleLevel(scene_textures[texture_index], scene_sampler, uv, 0.0);
+    return scene_texture_sample_level(texture_index, uv, 0.0);
 }
 
 fn dead_vertex() -> VertexOut {
@@ -302,6 +301,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 fn fs_feedback(in: VertexOut) {
     if !texture_feedback_visible(in.clip) { discard; }
     if in.texture_index != 0xffffffffu && in.color.a >= 0.5 {
-        texture_demand_note_level(in.texture_index, 0.0);
+        _ = sample_cable_texture(in.texture_index, in.uv);
     }
 }

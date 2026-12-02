@@ -185,6 +185,8 @@ pub struct CableRenderPass {
     /// that re-draws them at a reduced resolution to note which images they
     /// read ([`Self::feedback`], `helio_mats::feedback`).
     role: helio_mats::ProgramRole,
+    /// The feedback pass's resolution (`helio_mats::FeedbackLayout`, the table's).
+    feedback_layout: helio_mats::FeedbackLayout,
     ribbon_pipeline: wgpu::RenderPipeline,
     tube_pipeline: wgpu::RenderPipeline,
     /// Fullscreen diagnostics view; binds group 0 only. The feedback pass has
@@ -227,6 +229,7 @@ impl CableRenderPass {
             color_format,
             settings,
             helio_mats::ProgramRole::Shading,
+            helio_mats::FeedbackLayout::default(),
         )
     }
 
@@ -235,12 +238,13 @@ impl CableRenderPass {
     /// of the resolution into no target, with a fragment shader that only
     /// notes the image each strand reads, where the strand is the frame's
     /// visible surface. The drawing pass records nothing, so it keeps early
-    /// depth rejection.
+    /// depth rejection. `layout` is the resolution the table measures at.
     pub fn feedback(
         device: &wgpu::Device,
         texture_binding: helio_mats::MaterialBindingConfig,
         color_format: wgpu::TextureFormat,
         settings: CableSettings,
+        layout: helio_mats::FeedbackLayout,
     ) -> Self {
         Self::build(
             device,
@@ -248,6 +252,7 @@ impl CableRenderPass {
             color_format,
             settings,
             helio_mats::ProgramRole::Feedback,
+            layout,
         )
     }
 
@@ -257,6 +262,7 @@ impl CableRenderPass {
         color_format: wgpu::TextureFormat,
         settings: CableSettings,
         role: helio_mats::ProgramRole,
+        feedback_layout: helio_mats::FeedbackLayout,
     ) -> Self {
         let feedback = role == helio_mats::ProgramRole::Feedback;
         // The debug views read the rows and counts in the fragment stage too.
@@ -377,6 +383,7 @@ impl CableRenderPass {
         let fragment = if feedback { "fs_feedback" } else { "fs_main" };
         Self {
             role,
+            feedback_layout,
             ribbon_pipeline: pipeline("GPU cable ribbons", &layout, "vs_ribbon", fragment, true),
             tube_pipeline: pipeline("GPU cable tubes", &layout, "vs_tube", fragment, true),
             debug_pipeline: (!feedback).then(|| {
@@ -525,6 +532,10 @@ impl RenderPass for CableRenderPass {
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         if self.role == helio_mats::ProgramRole::Feedback {
+            // A render the pass does not run in opens no render pass at all.
+            if helio_mats::feedback::skips(resources) {
+                return None;
+            }
             // No target: the frame's depth, read-only (the pass samples it as
             // its guard), is the one attachment a pass needs.
             return Some(wgpu::RenderPassDescriptor {
@@ -666,8 +677,8 @@ impl RenderPass for CableRenderPass {
         let Some(textures) = textures else {
             return Ok(());
         };
-        if feedback && !helio_mats::feedback::is_active(textures.feedback_origin) {
-            // Not a frame the feedback pass runs in (`helio_mats::feedback::PERIOD`).
+        if feedback && helio_mats::feedback::skips(ctx.registry) {
+            // Not a render the feedback pass runs in (its cadence, off, or a multiview frame).
             return Ok(());
         }
         let mut pass = ctx.render_cmds().ok_or_else(|| {
@@ -702,10 +713,14 @@ impl RenderPass for CableRenderPass {
         if feedback {
             // A fraction of the frame's resolution, each pixel standing for
             // one texel of its block this frame (`helio_mats::feedback`).
-            let [x, y, width, height] =
-                helio_mats::feedback::viewport(ctx.width, ctx.height, textures.feedback_origin);
+            let [x, y, width, height] = helio_mats::feedback::viewport_for(
+                self.feedback_layout,
+                ctx.width,
+                ctx.height,
+                textures.feedback_origin,
+            );
             pass.set_viewport(x, y, width, height, 0.0, 1.0);
-            helio_mats::feedback::note_drawn(ctx.registry);
+            helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
         }
         pass.set_bind_group(0, self.bind_group.as_ref().expect("bind group built"), &[]);
         pass.set_bind_group(1, self.texture_bind_group.as_ref().expect("texture group built"), &[]);
@@ -742,15 +757,7 @@ fn cable_shader_source(
     settings: CableSettings,
     role: helio_mats::ProgramRole,
 ) -> String {
-    let src = draw_wgsl(settings, role);
-    if binding.uses_binding_arrays() {
-        src.replace(
-            "binding_array<texture_2d<f32>, 256>",
-            &format!("binding_array<texture_2d<f32>, {}>", binding.max_textures),
-        )
-    } else {
-        helio_mats::apply_webgpu_decal_bindings(&src, binding.max_textures)
-    }
+    binding.lower_scene_texture_table(&draw_wgsl(settings, role))
 }
 
 #[cfg(test)]
@@ -785,7 +792,12 @@ mod tests {
         // Every quality's shader, in both roles.
         for (segments, tube_sides) in [(16, 6), (24, 8), (32, 12), (48, 16)] {
             for role in [ProgramRole::Shading, ProgramRole::Feedback] {
-                validate(&draw_wgsl(
+                let binding = MaterialBindingConfig {
+                    mode: MaterialBindingMode::BindingArray,
+                    max_textures: 4,
+                };
+                validate(&cable_shader_source(
+                    binding,
                     CableSettings {
                         segments,
                         tube_sides,
