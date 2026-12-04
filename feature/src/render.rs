@@ -693,6 +693,7 @@ impl RenderPass for CableRenderPass {
                 textures.texture_views,
                 textures.sampler,
                 textures.entries,
+                textures.graph_textures,
             );
             if feedback {
                 // The demand buffer and the guard's inputs: only the feedback
