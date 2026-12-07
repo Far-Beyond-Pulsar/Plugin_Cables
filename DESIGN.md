@@ -32,7 +32,7 @@ pairing, the definition GPU rows and the render feature.
 
 ## AAA comparison and scale
 
-Unreal's Cable Component uses a Verlet-style segment chain with distance
+another engine's Cable Component uses a Verlet-style segment chain with distance
 constraints; rope solvers such as XPBD iterate stretch and bend constraints
 for stability. This version draws an analytic sag and wind sway in the vertex
 stage; a persistent per-cable simulation is future work and would add its
