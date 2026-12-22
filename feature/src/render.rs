@@ -166,7 +166,7 @@ pub struct CableRenderPass {
     rows_live: bool,
     debug_mode: u32,
     bind_group: Option<wgpu::BindGroup>,
-    bound_buffers: Option<[wgpu::Buffer; 5]>,
+    bound_buffers: Option<[wgpu::Buffer; 6]>,
 }
 
 impl CableRenderPass {
@@ -234,6 +234,7 @@ impl CableRenderPass {
                 storage_entry(3, true, v),
                 storage_entry(4, true, v),
                 storage_entry(5, true, v),
+                storage_entry(6, true, wgpu::ShaderStages::VERTEX),
             ],
         });
         let mut texture_entries = Vec::new();
@@ -617,6 +618,7 @@ impl RenderPass for CableRenderPass {
             spans,
             state,
             strands,
+            span_definitions,
             copies,
             draws,
             ..
@@ -624,6 +626,7 @@ impl RenderPass for CableRenderPass {
             spans: empty,
             state: empty,
             strands: empty,
+            span_definitions: empty,
             ribbon_count: 0,
             tube_count: 0,
             meshed_count: 0,
@@ -642,6 +645,7 @@ impl RenderPass for CableRenderPass {
             strands.clone(),
             spans.clone(),
             state.clone(),
+            span_definitions.clone(),
         ];
         if self.bound_buffers.as_ref() != Some(&key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -654,6 +658,7 @@ impl RenderPass for CableRenderPass {
                     entry(3, strands),
                     entry(4, spans),
                     entry(5, state),
+                    entry(6, span_definitions),
                 ],
             }));
             self.bound_buffers = Some(key);

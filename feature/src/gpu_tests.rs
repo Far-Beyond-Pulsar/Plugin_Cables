@@ -50,6 +50,7 @@ struct Noted {
     state: Option<wgpu::Buffer>,
     signature: u64,
     moving: bool,
+    span_definitions: Option<wgpu::Buffer>,
 }
 
 struct Note(Arc<Mutex<Noted>>);
@@ -75,6 +76,7 @@ impl RenderPass for Note {
                 .get(helio_core::resource_keys::depth_draw_signature())
                 .unwrap_or(0),
             moving: cables.is_some_and(|cables| cables.moving),
+            span_definitions: cables.map(|cables| cables.span_definitions.clone()),
         };
         Ok(())
     }
@@ -92,6 +94,8 @@ struct Stage {
     depth: wgpu::Texture,
     camera: GpuCameraUniforms,
     definition: CableDefinitionRow,
+    /// Rows the join packed ahead of [`Self::definition`].
+    ahead: Vec<CableDefinitionRow>,
     /// Changes with the definition, as SceneDB's does.
     definition_content: u64,
     spans: Option<Arc<CableSpans>>,
@@ -246,6 +250,7 @@ impl Stage {
             queue,
             camera,
             definition,
+            ahead: Vec::new(),
             definition_content: 1,
             spans: None,
             origin: DVec3::ZERO,
@@ -279,7 +284,9 @@ impl Stage {
         self.frame += 1;
         self.graph.set_delta_time(FRAME);
         self.graph.set_frame_clock(self.time, delta);
-        let rows = buffer(&device, bytemuck::bytes_of(&self.definition));
+        let mut packed = self.ahead.clone();
+        packed.push(self.definition);
+        let rows = buffer(&device, bytemuck::cast_slice(&packed));
         let handle = || BufferHandle {
             buffer: rows.clone(),
             epoch: 0,
@@ -934,5 +941,38 @@ fn copies_of_a_mesh_stand_upright_one_after_the_other() {
             [0.0; 2],
             "axis {axis}: past the ends"
         );
+    }
+}
+
+/// Each cable's row is the one a search of the rows finds, the first enabled
+/// row of its ID, so every vertex reads what searching at that vertex read.
+/// A moved end keeps it.
+#[test]
+fn each_span_is_resolved_to_the_row_a_search_finds() {
+    let cable = |key, id, y: f32| CableSpan {
+        id,
+        ..span(key, Vec3::new(-2.0, y, 0.0), Vec3::new(2.0, y, 0.0))
+    };
+    let mut stage = Stage::new(definition(), &[cable(1, 7, 0.0)]);
+    let row = |id, enabled| CableDefinitionRow {
+        id,
+        enabled,
+        ..definition()
+    };
+    stage.ahead = vec![row(9, 1), row(7, 0), row(7, 1)];
+    stage.edit(|_| {});
+    for y in [0.0, 1.0] {
+        stage.publish(&[cable(1, 7, y), cable(10, 9, 0.0), cable(20, 77, 0.0)]);
+        stage.frame(FRAME);
+        let buffer = stage.noted().span_definitions.expect("published");
+        let resolved: Vec<u32> = bytemuck::pod_collect_to_vec(&stage.read(&buffer));
+        let searched = |id: u32| {
+            let mut rows = stage.ahead.iter().chain([&stage.definition]);
+            rows.position(|row| row.id == id && row.enabled != 0)
+                .map_or(u32::MAX, |k| {
+                    (k * std::mem::size_of::<CableDefinitionRow>() / 4) as u32
+                })
+        };
+        assert_eq!(resolved[..3], [7, 9, 77].map(searched));
     }
 }

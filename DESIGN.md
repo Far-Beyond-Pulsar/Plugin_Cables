@@ -25,6 +25,9 @@ pairing, the definition GPU rows and the render feature.
   views draw the frame. It is the one owner of where a cable is: it uploads the
   spans and strand lists when the payload changes, moves every cable on the
   GPU and publishes `CableStrands` (buffers and counts) for the drawing passes.
+  It also finds each cable's definition row, once (`cables_resolve.wgsl`), when
+  the cables' IDs or the packed rows change. The simulation and every drawing
+  pass read that word; nothing searches the rows per step or per vertex.
 - **Drawing** is `CableRenderPass`, in `Slot::Lighting` before the sky's
   composite: one instanced draw of the ribbons and one of the tubes (one
   instance per bundle lane), generated in the vertex stage along the curve
