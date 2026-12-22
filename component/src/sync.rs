@@ -14,9 +14,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use cables_api::{CABLE_SPANS, CableSpan, CableSpans, MAX_BUNDLE_LANES};
+use cables_api::{CABLE_SPANS, CableMesh, CableSpan, CableSpans, MAX_BUNDLE_LANES};
 use engine_backend::scene::{SpaceProducer, SpaceTable};
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use pulsar_scene_model::Visibility;
 use pulsar_scene_model::attachments::enabled_components;
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
@@ -70,6 +70,9 @@ pub struct Pairing {
 
 struct Definition {
     tube: bool,
+    /// What it is made of, but for the copies each cable has room for.
+    mesh: Option<CableMesh>,
+    droop: f32,
     lanes: u32,
     windy: bool,
 }
@@ -84,14 +87,16 @@ pub fn pair_cables(world: &World, origin: DVec3) -> Pairing {
 
     let mut cables: Vec<_> = enabled_components::<CableComponent>(world)
         .filter(|(_, owner, cable)| cable.enabled && cable.id != 0 && visible(*owner))
-        .map(|(instance, _, cable)| (instance.bits(), cable))
+        .map(|(instance, _, cable)| (instance, cable))
         .collect();
-    cables.sort_by_key(|(bits, _)| *bits);
+    cables.sort_by_key(|(instance, _)| instance.bits());
     let mut definitions: BTreeMap<u32, (Definition, usize)> = BTreeMap::new();
-    for (_, cable) in cables {
+    for (instance, cable) in cables {
         let tube = cable.render_mode == CableRenderMode::ThreeD;
         let definition = Definition {
             tube,
+            mesh: crate::mesh::resolved(world, instance, cable),
+            droop: cable.droop.clamp(0.0, 1.0),
             lanes: if tube {
                 cable.bundle_count.clamp(1, MAX_BUNDLE_LANES)
             } else {
@@ -157,6 +162,11 @@ pub fn pair_cables(world: &World, origin: DVec3) -> Pairing {
                     to: *to,
                     tube: definition.tube,
                     lanes: definition.lanes,
+                    mesh: definition.mesh.map(|mesh| {
+                        let straight = Vec3::from(*from).distance(Vec3::from(*to));
+                        let copies = crate::mesh::copies(&mesh, straight, definition.droop);
+                        CableMesh { copies, ..mesh }
+                    }),
                     windy: definition.windy,
                 });
             }

@@ -8,7 +8,7 @@ enable wgpu_binding_array;
 @group(0) @binding(0) var<uniform> u: CableUniforms;
 @group(0) @binding(1) var<storage, read> definition_words: array<u32>;
 @group(0) @binding(2) var<uniform> camera: Camera;
-// The drawn strands, the ribbons before the tubes: which span, and which
+// The drawn strands, the ribbons before the tubes, those made of a mesh last: which span, and which
 // lane of its bundle.
 @group(0) @binding(3) var<storage, read> strands: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> spans: array<Span>;
@@ -104,84 +104,150 @@ fn dead_vertex() -> VertexOut {
     return out;
 }
 
-// `tube` selects the round cross-section; `face` is the tube side (0 for a
-// ribbon).
-fn emit(segment: u32, face: u32, corner: u32, strand: Strand, tube: bool) -> VertexOut {
-    let definition = find_definition(strand.span.id);
-    if (definition == 0xffffffffu) { return dead_vertex(); }
-    let bundle_count = select(1u, clamp(definition_words[definition + 3u], 1u, BUNDLE_LANES), tube);
-    let lane = strand.lane;
-    if (lane >= bundle_count) { return dead_vertex(); }
+// A place along a strand, and the directions its surface is built in.
+struct Station {
+    // The strand's line there, and where it was drawn last frame.
+    at: vec3<f32>,
+    before: vec3<f32>,
+    along: vec3<f32>,
+    // Around the strand: sideways, and across that and the strand (downwards,
+    // on one that hangs).
+    side: vec3<f32>,
+    down: vec3<f32>,
+    // Metres from the cable's start, on the straight line between its ends.
+    distance: f32,
+};
 
-    let t0 = f32(segment) / f32(SEGMENTS);
-    let next = min(t0 + 1.0 / f32(SEGMENTS), 1.0);
-    let t = select(t0, next, corner == 1u || corner == 2u || corner == 4u);
-    let side = select(-1.0, 1.0, corner == 2u || corner == 4u || corner == 5u);
+// Station `t` of the way along a strand of the definition at `definition`,
+// a bundle's lane set off to its place when `bundled`.
+fn station_at(strand: Strand, definition: u32, t: f32, bundled: bool) -> Station {
     let chord = strand.span.end - strand.span.start;
-    let span = length(chord);
     let straight = normalize(chord + vec3<f32>(0.00001, 0.0, 0.0));
     let base = strand.span.slot * STATE_VECS;
     let point = path(base + STATE_POSITIONS, t);
-    let tangent = normalize(point.along + straight * 1e-6);
-    let view_right = normalize(vec3<f32>(camera.view[0][0], camera.view[1][0], camera.view[2][0]));
-    // Camera-facing ribbon: the width runs perpendicular to both the cable and
-    // the view direction. Edge-on (cable along the view axis) the ribbon has no
-    // visible width, so fall back to the camera's right axis, never a NaN.
-    let view_back = vec3<f32>(camera.view[0][2], camera.view[1][2], camera.view[2][2]);
-    let facing = cross(tangent, view_back);
-    var width_axis = view_right;
-    if (dot(facing, facing) > 1e-8) { width_axis = normalize(facing); }
-    let spacing = fword(definition_words[definition + 5u]);
-    let lanes_per_axis = u32(ceil(sqrt(f32(bundle_count))));
-    let bundle_x = lane % lanes_per_axis;
-    let bundle_y = lane / lanes_per_axis;
-    let offset_x = (f32(bundle_x) - (f32(lanes_per_axis) - 1.0) * 0.5) * spacing;
-    let offset_y = (f32(bundle_y) - (f32(lanes_per_axis) - 1.0) * 0.5) * spacing;
-    let radius = max(fword(definition_words[definition + 4u]), 0.001);
-    let next_face = (face + 1u) % TUBE_SIDES;
-    let angle0 = TAU * f32(face) / f32(TUBE_SIDES);
-    let angle1 = TAU * f32(next_face) / f32(TUBE_SIDES);
-    let angle = select(angle0, angle1, side > 0.0);
-    // The tube's frame follows the curve around one sideways axis, the whole
+    var out: Station;
+    out.along = normalize(point.along + straight * 1e-6);
+    out.distance = t * length(chord);
+    // The frame follows the curve around one sideways axis, the whole
     // cable's, so it does not twist along the way. The cable hangs in the
     // plane that axis stands on, so the two are never close to parallel
     // unless the wind turns the cable out of it.
     let reference = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(straight.y) > 0.9);
     let sideways = normalize(cross(straight, reference));
-    let tube_binormal = normalize(cross(tangent, sideways) + reference * 1e-6);
-    let tube_normal = cross(tube_binormal, tangent);
-    let circular = tube_normal * cos(angle) + tube_binormal * sin(angle);
-    let bundle_offset = tube_normal * offset_x + tube_binormal * offset_y;
-    let final_width_axis = select(width_axis, circular, tube);
-    let width = select(side * radius, radius, tube);
-    let offset = bundle_offset + final_width_axis * width;
-    let pos = strand.span.start + point.at + offset;
+    out.down = normalize(cross(out.along, sideways) + reference * 1e-6);
+    out.side = cross(out.down, out.along);
+    var offset = vec3<f32>(0.0);
+    if (bundled) {
+        let spacing = fword(definition_words[definition + 5u]);
+        let lanes = clamp(definition_words[definition + 3u], 1u, BUNDLE_LANES);
+        let across = u32(ceil(sqrt(f32(lanes))));
+        let place = vec2<f32>(f32(strand.lane % across), f32(strand.lane / across));
+        let set_off = (place - (f32(across) - 1.0) * 0.5) * spacing;
+        offset = out.side * set_off.x + out.down * set_off.y;
+    }
+    out.at = strand.span.start + point.at + offset;
     // Where the same point was drawn last frame. Its offset from the cable's
     // line is taken as this frame's: a cable turns little in a frame.
-    var last = pos;
+    out.before = out.at;
     if (u.moving != 0u) {
         let start_moved = bitcast<vec3<f32>>(state[base + 2u].xyz);
-        last = strand.span.start - start_moved + path(base + STATE_DRAWN, t).at + offset;
+        out.before = strand.span.start - start_moved + path(base + STATE_DRAWN, t).at + offset;
     }
+    return out;
+}
+
+// The strand's definition, or 0xffffffff when it draws nothing.
+fn strand_definition(strand: Strand, bundled: bool) -> u32 {
+    let definition = find_definition(strand.span.id);
+    if (definition == 0xffffffffu) { return definition; }
+    let lanes = select(1u, clamp(definition_words[definition + 3u], 1u, BUNDLE_LANES), bundled);
+    return select(definition, 0xffffffffu, strand.lane >= lanes);
+}
+
+// The surface point `offset` from a station's line.
+fn emit(station: Station, definition: u32, offset: vec3<f32>, uv: vec2<f32>) -> VertexOut {
     var out: VertexOut;
-    out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
-    out.world = pos;
-    out.before = camera.prev_view_proj * vec4<f32>(last, 1.0);
+    out.world = station.at + offset;
+    out.clip = camera.view_proj * vec4<f32>(out.world, 1.0);
+    out.before = camera.prev_view_proj * vec4<f32>(station.before + offset, 1.0);
     out.color = unpack4x8unorm(definition_words[definition + 14u]);
-    out.uv = vec2<f32>(t * span, side * 0.5 + 0.5);
+    out.uv = uv;
     out.texture_index = definition_words[definition + 13u];
     out.alpha_cutoff = fword(definition_words[definition + 15u]);
     return out;
 }
 
+// Corner `corner` of a segment's quad: how far along the strand, and which
+// side of the quad (-1 or 1).
+fn quad(segment: u32, corner: u32) -> vec2<f32> {
+    let next = corner == 1u || corner == 2u || corner == 4u;
+    let t = min(f32(segment + u32(next)) / f32(SEGMENTS), 1.0);
+    return vec2<f32>(t, select(-1.0, 1.0, corner == 2u || corner == 4u || corner == 5u));
+}
+
+fn cable_radius(definition: u32) -> f32 {
+    return max(fword(definition_words[definition + 4u]), 0.001);
+}
+
 @vertex
 fn vs_ribbon(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
-    return emit(vertex / 6u, 0u, vertex % 6u, ribbon_strand(instance), false);
+    let strand = ribbon_strand(instance);
+    let definition = strand_definition(strand, false);
+    if (definition == 0xffffffffu) { return dead_vertex(); }
+    let corner = quad(vertex / 6u, vertex % 6u);
+    let station = station_at(strand, definition, corner.x, false);
+    // Camera-facing: the width runs perpendicular to both the cable and the
+    // view direction. Edge-on (cable along the view axis) the ribbon has no
+    // visible width, so fall back to the camera's right axis, never a NaN.
+    let view_back = vec3<f32>(camera.view[0][2], camera.view[1][2], camera.view[2][2]);
+    let facing = cross(station.along, view_back);
+    var across = normalize(vec3<f32>(camera.view[0][0], camera.view[1][0], camera.view[2][0]));
+    if (dot(facing, facing) > 1e-8) { across = normalize(facing); }
+    return emit(station, definition, across * (corner.y * cable_radius(definition)),
+        vec2<f32>(station.distance, corner.y * 0.5 + 0.5));
 }
 
 @vertex
 fn vs_tube(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
-    return emit(vertex / (TUBE_SIDES * 6u), (vertex / 6u) % TUBE_SIDES, vertex % 6u, tube_strand(instance), true);
+    let strand = tube_strand(instance);
+    let definition = strand_definition(strand, true);
+    if (definition == 0xffffffffu) { return dead_vertex(); }
+    let corner = quad(vertex / (TUBE_SIDES * 6u), vertex % 6u);
+    let station = station_at(strand, definition, corner.x, true);
+    let edge = ((vertex / 6u) % TUBE_SIDES + u32(corner.y > 0.0)) % TUBE_SIDES;
+    let angle = TAU * f32(edge) / f32(TUBE_SIDES);
+    let around = station.side * cos(angle) + station.down * sin(angle);
+    return emit(station, definition, around * cable_radius(definition),
+        vec2<f32>(station.distance, corner.y * 0.5 + 0.5));
+}
+
+// A vertex of a mesh a cable is made of, and which copy of it (`MeshCopy`):
+// strand, copy, copies, the mesh's axis along the cable; where the mesh
+// begins on that axis, its length there, its scale.
+struct MeshIn {
+    @location(0) position: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(6) mesh_copy: vec4<u32>,
+    @location(7) fit: vec4<f32>,
+};
+
+@vertex
+fn vs_mesh(in: MeshIn) -> VertexOut {
+    let strand = tube_strand(in.mesh_copy.x);
+    let definition = strand_definition(strand, true);
+    if (definition == 0xffffffffu) { return dead_vertex(); }
+    // The mesh turned so that its axis runs along the cable and what was up
+    // in it (its z, for one modelled along y) stays up: a rotation, whichever
+    // the axis, so its triangles keep their sides.
+    let p = in.position;
+    var turned = vec3<f32>(-p.x, p.y, p.z);
+    if (in.mesh_copy.w == 0u) { turned = vec3<f32>(p.z, p.y, p.x); }
+    if (in.mesh_copy.w == 1u) { turned = vec3<f32>(p.x, p.z, p.y); }
+    let within = clamp((turned.z - in.fit.x) / in.fit.y, 0.0, 1.0);
+    let t = (f32(in.mesh_copy.y) + within) / f32(in.mesh_copy.z);
+    let station = station_at(strand, definition, t, true);
+    let offset = (station.side * turned.x - station.down * turned.y) * in.fit.z;
+    return emit(station, definition, offset, in.uv);
 }
 
 // ── Debug views ─────────────────────────────────────────────────────────────

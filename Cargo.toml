@@ -13,7 +13,7 @@ autoexamples = false
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 default = []
 # The properties panel's reset button. A game links the root without it.
-editor = ["dep:gpui-ce", "dep:ui", "dep:pulsar_reflection", "pulsar_reflection/prims-gpui"]
+editor = ["cables_component/editor", "dep:gpui-ce", "dep:ui", "dep:pulsar_reflection", "pulsar_reflection/prims-gpui"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).

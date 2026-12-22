@@ -1,9 +1,11 @@
 use cables_api::{CABLE_DEFINITIONS, MAX_BUNDLE_LANES};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_frame_api::gbuffer;
+use helio_mesh_api::{MESH_INDICES, MESH_VERTICES, PackedVertex};
 
 use crate::CableSettings;
 use crate::simulate::{CableStrands, STRANDS, definition_count, state_wgsl, strands};
+use crate::strands::MeshCopy;
 
 /// Renderer debug modes this feature lists (the next free ids after the
 /// shading-cost view's 60).
@@ -37,6 +39,7 @@ struct CableUniforms {
     frame: u32,
     flags: u32,
     ribbon_count: u32,
+    /// Tubes, those made of a mesh included.
     tube_count: u32,
     /// Whether a cable is drawn somewhere else than last frame: its motion
     /// is then its own, not only the camera's.
@@ -142,6 +145,7 @@ pub struct CableRenderPass {
     target: CableTarget,
     ribbon_pipeline: wgpu::RenderPipeline,
     tube_pipeline: wgpu::RenderPipeline,
+    mesh_pipeline: wgpu::RenderPipeline,
     /// Fullscreen diagnostics view; binds group 0 only. The feedback pass has
     /// none.
     debug_pipeline: Option<wgpu::RenderPipeline>,
@@ -157,6 +161,7 @@ pub struct CableRenderPass {
     settings: CableSettings,
     ribbon_count: u32,
     tube_count: u32,
+    meshed_count: u32,
     definition_count: u32,
     rows_live: bool,
     debug_mode: u32,
@@ -295,6 +300,16 @@ impl CableRenderPass {
         };
         let clip = [(helio_frame_api::view::CLIP_CONSTANT, 1.0)];
         let constants: &[(&str, f64)] = if target.clipped { &clip } else { &[] };
+        // A mesh's vertices, and its copies beside them; the other entries
+        // make their own.
+        let mesh_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: PackedVertex::STRIDE,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[PackedVertex::POSITION, PackedVertex::UV0],
+            }),
+            Some(MeshCopy::LAYOUT),
+        ];
         let pipeline = |label, layout, vertex_entry, fragment_entry, solid: bool| {
             let color_targets = color_targets(solid);
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -304,7 +319,11 @@ impl CableRenderPass {
                     module: &shader,
                     entry_point: Some(vertex_entry),
                     compilation_options: Default::default(),
-                    buffers: &[],
+                    buffers: if vertex_entry == "vs_mesh" {
+                        &mesh_buffers
+                    } else {
+                        &[]
+                    },
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -368,6 +387,7 @@ impl CableRenderPass {
             target,
             ribbon_pipeline: pipeline("GPU cable ribbons", &layout, "vs_ribbon", fragment, true),
             tube_pipeline: pipeline("GPU cable tubes", &layout, "vs_tube", fragment, true),
+            mesh_pipeline: pipeline("GPU cable meshes", &layout, "vs_mesh", fragment, true),
             debug_pipeline: (!feedback).then(|| {
                 pipeline(
                     "Cable diagnostics view",
@@ -395,6 +415,7 @@ impl CableRenderPass {
             settings,
             ribbon_count: 0,
             tube_count: 0,
+            meshed_count: 0,
             definition_count: 0,
             rows_live: false,
             debug_mode: 0,
@@ -428,7 +449,12 @@ impl RenderPass for CableRenderPass {
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
-        &["cable_definitions"]
+        const BUFFERS: &[&str] = &[
+            "cable_definitions",
+            MESH_VERTICES.name(),
+            MESH_INDICES.name(),
+        ];
+        BUFFERS
     }
 
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
@@ -552,6 +578,7 @@ impl RenderPass for CableRenderPass {
         let cables = ctx.registry.get(strands());
         self.ribbon_count = cables.map_or(0, |cables| cables.ribbon_count);
         self.tube_count = cables.map_or(0, |cables| cables.tube_count);
+        self.meshed_count = cables.map_or(0, |cables| cables.meshed_count);
         let textures_ok = ctx
             .registry
             .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
@@ -567,7 +594,7 @@ impl RenderPass for CableRenderPass {
                 frame: ctx.frame_num as u32,
                 flags,
                 ribbon_count: self.ribbon_count,
-                tube_count: self.tube_count,
+                tube_count: self.tube_count + self.meshed_count,
                 moving: u32::from(cables.is_some_and(|cables| cables.moving)),
                 viewport: [ctx.width as f32, ctx.height as f32],
             }),
@@ -578,7 +605,8 @@ impl RenderPass for CableRenderPass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let feedback = self.role == helio_mats::ProgramRole::Feedback;
         let diagnostics = !feedback && self.debug_mode == CABLE_DIAGNOSTICS_VIEW;
-        let nothing = self.definition_count == 0 || (self.ribbon_count | self.tube_count) == 0;
+        let nothing = self.definition_count == 0
+            || (self.ribbon_count | self.tube_count | self.meshed_count) == 0;
         if !diagnostics && nothing {
             return Ok(());
         }
@@ -589,6 +617,8 @@ impl RenderPass for CableRenderPass {
             spans,
             state,
             strands,
+            copies,
+            draws,
             ..
         } = ctx.registry.get(strands()).unwrap_or(CableStrands {
             spans: empty,
@@ -596,6 +626,9 @@ impl RenderPass for CableRenderPass {
             strands: empty,
             ribbon_count: 0,
             tube_count: 0,
+            meshed_count: 0,
+            copies: empty,
+            draws: &[],
             moving: false,
         });
         let definitions = ctx
@@ -708,6 +741,24 @@ impl RenderPass for CableRenderPass {
             pass.set_pipeline(&self.tube_pipeline);
             let vertices = self.settings.segments * self.settings.tube_sides * 6;
             pass.draw(0..vertices, 0..self.tube_count);
+        }
+        let pool = |key| {
+            ctx.scene_buffers
+                .get(key)
+                .map(|handle| handle.buffer.slice(..))
+        };
+        if let (false, Some(vertices), Some(indices)) = (
+            draws.is_empty(),
+            pool(MESH_VERTICES.key()),
+            pool(MESH_INDICES.key()),
+        ) {
+            pass.set_pipeline(&self.mesh_pipeline);
+            pass.set_vertex_buffer(0, vertices);
+            pass.set_vertex_buffer(1, copies.slice(..));
+            pass.set_index_buffer(indices, wgpu::IndexFormat::Uint32);
+            for draw in draws {
+                pass.draw_indexed(draw.indices.clone(), draw.base_vertex, draw.copies.clone());
+            }
         }
         Ok(())
     }

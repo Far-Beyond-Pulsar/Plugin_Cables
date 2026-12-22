@@ -8,4 +8,6 @@ provides = [
 ]
 requires = [
   { id = "pulsar.materials.api", optional = true },
+  # The mesh a 3D cable can be made of; without it cables are round tubes.
+  { id = "pulsar.meshes.api", optional = true },
 ]

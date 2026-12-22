@@ -28,8 +28,33 @@ pairing, the definition GPU rows and the render feature.
 - **Drawing** is `CableRenderPass`, in `Slot::Lighting` before the sky's
   composite: one instanced draw of the ribbons and one of the tubes (one
   instance per bundle lane), generated in the vertex stage along the curve
-  through the simulated points. The texture feedback pass draws the same
-  strands.
+  through the simulated points, and one indexed draw per mesh cables are made
+  of. The texture feedback pass draws the same strands.
+
+## Cables made of a mesh
+
+The meshes own mesh files, their loading and the geometry pools. A cable names a
+`.mesh` with a path type of its own (`CableMeshPath`, as the physics collider and
+the sprite animator name theirs), so nothing here links the meshes' component crate.
+`CableMeshHost`, a render host part, puts what the cables name on their entities as
+`helio_mesh_api::OwnedGeometryWants`: the contract stored foliage already draws
+meshes without an object through. The meshes' host holds the mesh in the shared
+pools and answers with an `OwnedMesh` (its index range, base vertex and box).
+`CableSync` sizes it to the cable and publishes it in the span as a `CableMesh`; a
+span without one is a round tube, which is all a game without the meshes plugin has.
+
+- The mesh is swept, not instanced rigidly: each vertex is placed at its own point
+  of the curve, in the frame the tube is built in, by a rotation (never a mirror
+  image). Neighbouring copies share the plane they meet in, so a closed section has
+  no seams.
+- A cable holds the whole number of copies closest to the mesh's proportions
+  over the length of its sag, at most 4,096, each stretched to its share.
+- One draw per mesh, whatever cables it is on, with one 32-byte row per copy. The
+  rows are rebuilt with the strand lists: when the payload changes, not per frame.
+- The cable's color, texture and cut-out apply, on the mesh's texture coordinates.
+  The mesh's materials do not: cables light themselves and have no G-buffer.
+- Triangles are the mesh's own at any distance: there is no level of detail for it,
+  and a strand is not culled when out of view, as with tubes.
 
 ## Simulation
 
@@ -91,7 +116,7 @@ workgroups. It has no collision with the scene and no attached bodies.
 
 A cable pair is inherently `n(n-1)/2` for an ID with `n` connectors. The
 producer bounds that (64 connectors per ID, 4,096 spans per frame) and the
-draw bounds instances (65,536 per list), warning when it drops any. CPU work
+draw bounds instances (65,536 per list, copies of meshes included), warning when it drops any. CPU work
 scales with connectors per frame; uploads scale with changes to the span
 payload (an endpoint that moves changes it); GPU work scales with drawn
 strands, segments and pixels; the simulation with cables that are not at rest.
@@ -103,12 +128,13 @@ frame.
 - `api`: the definition row ABI, the `CABLE_DEFINITIONS` buffer contract and
   the `CableSpans` payload and its contract.
 - `component`: the authored classes, the definition source row and mirror,
-  the definition join (`row_derivation`) and `CableSync`.
+  the definition join (`row_derivation`), `CableSync` and the cables' meshes
+  (`mesh.rs`).
 - `feature`: `strands.rs` (slots, sleep, records: CPU only, tested without a
   GPU), `simulate.rs` and `simulate.wgsl`, `render.rs` and `cables.wgsl`, what
   the two shaders share (`strand_state.wgsl`), and the cable debug views (Cable
   Diagnostics, Cable Solid). `gpu_tests.rs` runs both passes in a graph and
   reads the state and the targets back.
 - root: all plugin-gated registrations (component classes, render feature,
-  scene rows, the space producer, texture binding) and, with `editor`, the
+  scene rows, the space producer, the mesh host, texture binding) and, with `editor`, the
   Reset button.

@@ -3,10 +3,11 @@
 //! and the drawing read. The positions themselves live on the GPU
 //! ([`crate::simulate`]) and are never read back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 
-use cables_api::{CableKey, CableSpan, CableSpans, MAX_BUNDLE_LANES};
+use cables_api::{CableKey, CableMesh, CableSpan, CableSpans, MAX_BUNDLE_LANES};
 use glam::{DVec3, Vec3};
 
 /// Links along each simulated cable. The drawing's segments follow a curve
@@ -52,6 +53,52 @@ pub(crate) struct SpanRow {
 /// One drawn strand: which row of the spans, and which lane of its bundle.
 pub(crate) type Strand = [u32; 2];
 
+/// One copy of a mesh along a strand, as the drawing's vertex stage reads it
+/// ([`MeshCopy::LAYOUT`]; `MeshIn` in `cables.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct MeshCopy {
+    /// Its strand, among the tubes' and the meshes' together.
+    pub strand: u32,
+    /// Which copy of how many along the cable.
+    pub index: u32,
+    pub count: u32,
+    /// As [`CableMesh`].
+    pub axis: u32,
+    pub start: f32,
+    pub length: f32,
+    pub scale: f32,
+    pub _pad: u32,
+}
+
+impl MeshCopy {
+    /// The copies as a per-instance vertex buffer, beside the mesh's vertices.
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint32x4,
+                offset: 0,
+                shader_location: 6,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 7,
+            },
+        ],
+    };
+}
+
+/// One draw: a mesh's triangles, and its copies among [`Strands::copies`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MeshDraw {
+    pub indices: Range<u32>,
+    pub base_vertex: i32,
+    pub copies: Range<u32>,
+}
+
 /// What a frame's simulation runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Plan {
@@ -85,7 +132,11 @@ pub(crate) struct Strands {
     published: Option<Arc<CableSpans>>,
     pub spans: Vec<SpanRow>,
     pub ribbons: Vec<Strand>,
+    /// The strands drawn as round tubes, and those made of a mesh.
     pub tubes: Vec<Strand>,
+    pub meshed: Vec<Strand>,
+    pub copies: Vec<MeshCopy>,
+    pub draws: Vec<MeshDraw>,
     /// Strands left out of a full list this time.
     pub dropped: bool,
     windy: bool,
@@ -136,6 +187,9 @@ impl Strands {
         self.spans.clear();
         self.ribbons.clear();
         self.tubes.clear();
+        self.meshed.clear();
+        let mut meshes: BTreeMap<(u32, u32, i32), Vec<MeshCopy>> = BTreeMap::new();
+        let mut copies = 0;
         self.dropped = false;
         self.windy = false;
         for span in list {
@@ -167,14 +221,43 @@ impl Strands {
                 epoch: held.epoch,
                 _pad: [0; 3],
             });
-            let (strands, lanes) = if span.tube {
-                (&mut self.tubes, span.lanes.clamp(1, MAX_BUNDLE_LANES))
-            } else {
-                (&mut self.ribbons, 1)
+            let mesh = span.mesh.filter(|_| span.tube);
+            let (strands, lanes) = match (span.tube, mesh) {
+                (false, _) => (&mut self.ribbons, 1),
+                (true, None) => (&mut self.tubes, span.lanes),
+                (true, Some(_)) => (&mut self.meshed, span.lanes),
             };
-            let room = most.saturating_sub(strands.len()).min(lanes as usize) as u32;
+            let lanes = lanes.clamp(1, MAX_BUNDLE_LANES);
+            let mut room = most.saturating_sub(strands.len()).min(lanes as usize) as u32;
+            if let Some(mesh) = mesh {
+                // A strand is drawn whole or not at all.
+                let each = mesh.copies.max(1) as usize;
+                room = room.min((most.saturating_sub(copies) / each) as u32);
+                copies += room as usize * each;
+                let first = strands.len() as u32;
+                meshes
+                    .entry((mesh.first_index, mesh.index_count, mesh.base_vertex))
+                    .or_default()
+                    .extend((0..room).flat_map(|lane| copies_of(mesh, first + lane)));
+            }
             self.dropped |= room < lanes;
             strands.extend((0..room).map(|lane| [row, lane]));
+        }
+        self.copies.clear();
+        self.draws.clear();
+        // The meshes' strands follow the tubes.
+        let tubes = self.tubes.len() as u32;
+        for ((first_index, index_count, base_vertex), copies) in meshes {
+            let first = self.copies.len() as u32;
+            self.copies.extend(copies.into_iter().map(|copy| MeshCopy {
+                strand: tubes + copy.strand,
+                ..copy
+            }));
+            self.draws.push(MeshDraw {
+                indices: first_index..first_index + index_count,
+                base_vertex,
+                copies: first..self.copies.len() as u32,
+            });
         }
         self.published = spans;
         true
@@ -221,6 +304,21 @@ impl Strands {
     }
 }
 
+/// The copies of `mesh` along the strand `strand`.
+fn copies_of(mesh: CableMesh, strand: u32) -> impl Iterator<Item = MeshCopy> {
+    let count = mesh.copies.max(1);
+    (0..count).map(move |index| MeshCopy {
+        strand,
+        index,
+        count,
+        axis: mesh.axis,
+        start: mesh.start,
+        length: mesh.length,
+        scale: mesh.scale,
+        _pad: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +333,7 @@ mod tests {
             to,
             tube: false,
             lanes: 1,
+            mesh: None,
             windy: false,
         }
     }
@@ -372,6 +471,72 @@ mod tests {
         assert_eq!(strands.tubes.len(), 8);
         assert_eq!(strands.tubes[6], [1, 0]);
         assert!(strands.ribbons.is_empty() && strands.dropped);
+    }
+
+    /// One draw a mesh, whatever cables it is on; its copies name strands that
+    /// come after the tubes'. A strand its copies do not fit is left out.
+    #[test]
+    fn cables_of_one_mesh_are_one_draw() {
+        let mesh = |first_index, copies| CableMesh {
+            first_index,
+            index_count: 6,
+            base_vertex: 3,
+            axis: 2,
+            start: 0.0,
+            length: 1.0,
+            scale: 0.1,
+            copies,
+        };
+        let cable = |key, lanes, mesh| CableSpan {
+            tube: true,
+            lanes,
+            mesh,
+            ..span(key, [0.0; 3], [4.0, 0.0, 0.0])
+        };
+        let cables = [
+            cable(1, 2, Some(mesh(60, 5))),
+            cable(10, 3, None),
+            cable(20, 1, Some(mesh(12, 7))),
+            cable(30, 1, Some(mesh(60, 4))),
+        ];
+        let mut strands = Strands::default();
+        strands.update(published(&cables), DVec3::ZERO, 100);
+        assert_eq!(strands.tubes, [[1, 0], [1, 1], [1, 2]]);
+        assert_eq!(strands.meshed, [[0, 0], [0, 1], [2, 0], [3, 0]]);
+        let draw = |first, copies| MeshDraw {
+            indices: first..first + 6,
+            base_vertex: 3,
+            copies,
+        };
+        assert_eq!(strands.draws, [draw(12, 0..7), draw(60, 7..21)]);
+        let named: Vec<[u32; 3]> = strands
+            .copies
+            .iter()
+            .map(|copy| [copy.strand, copy.index, copy.count])
+            .collect();
+        assert_eq!(
+            named[..8],
+            [
+                [5, 0, 7],
+                [5, 1, 7],
+                [5, 2, 7],
+                [5, 3, 7],
+                [5, 4, 7],
+                [5, 5, 7],
+                [5, 6, 7],
+                [3, 0, 5]
+            ]
+        );
+        assert_eq!(named[20], [6, 3, 4]);
+        assert!(!strands.dropped);
+
+        strands.update(published(&cables), DVec3::ZERO, 13);
+        assert_eq!(
+            strands.meshed,
+            [[0, 0], [0, 1]],
+            "10 copies leave no room for 7 or 4"
+        );
+        assert!(strands.dropped);
     }
 
     /// Slow frames take more steps of the same length, up to the most.

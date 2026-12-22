@@ -5,7 +5,9 @@
 //! portals pair by Link ID) and published as the frame's cable spans; the
 //! feature draws them with the definition's GPU row.
 
+pub mod mesh;
 pub mod sync;
+pub use mesh::CableMeshHost;
 pub use sync::{CableProblem, CableSync, Pairing, pair_cables};
 
 use engine_class_derive::{engine_class, world_component};
@@ -32,6 +34,20 @@ pub enum CableSurface {
     SolidColor,
     #[default]
     TileTexture,
+}
+
+pulsar_world_registry::asset_path_type! {
+    /// The mesh a 3D cable is made of.
+    pub CableMeshPath, empty = "Round tube", extensions = ["mesh"]
+}
+
+/// Which of its axes a cable's mesh was modelled along.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Reflectable)]
+pub enum CableMeshAxis {
+    X,
+    Y,
+    #[default]
+    Z,
 }
 
 /// How often a cable's simulation was started over: a number of its own type,
@@ -83,6 +99,17 @@ pub struct CableComponent {
     pub enabled: bool,
     #[property(category = "Appearance")]
     pub render_mode: CableRenderMode,
+    /// What a 3D cable is made of: copies of this mesh, end to end and bent
+    /// along it (a chain's link, a braid, a square duct), in place of the
+    /// round tube. It is drawn in the cable's color and texture, with the
+    /// mesh's own texture coordinates, and sized to be as wide as the tube:
+    /// its widest side is `radius` from its axis. A mesh that has to bend smoothly needs
+    /// vertices along its length.
+    #[property(category = "Appearance")]
+    pub mesh: CableMeshPath,
+    /// The mesh's axis that runs along the cable.
+    #[property(category = "Appearance")]
+    pub mesh_axis: CableMeshAxis,
     /// Resolved by the cable asset bindings when using 2D mode.
     #[property(category = "Appearance")]
     pub tile_texture: TextureSrc,
@@ -175,6 +202,8 @@ impl Default for CableComponent {
             id: 1,
             enabled: true,
             render_mode: CableRenderMode::TwoD,
+            mesh: CableMeshPath::default(),
+            mesh_axis: CableMeshAxis::default(),
             tile_texture: TextureSrc::default(),
             surface: CableSurface::TileTexture,
             color: [0.58, 0.52, 0.42, 1.0],

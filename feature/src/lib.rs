@@ -49,6 +49,8 @@ impl Feature for CablesFeature {
 
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(cables_api::CABLE_DEFINITIONS);
+        registrar.consumes(helio_mesh_api::MESH_VERTICES);
+        registrar.consumes(helio_mesh_api::MESH_INDICES);
         registrar.node(helio_frame_api::host_input("cable_definitions"));
         registrar.node(
             pass_node(

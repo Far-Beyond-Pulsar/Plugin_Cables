@@ -61,6 +61,14 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         name: "cables",
         new: || Box::new(cables_component::CableSync::default()),
     });
+    // The meshes the scene's cables are made of, asked of the meshes plugin.
+    p.add(
+        engine_backend::subsystems::render::helio_renderer::RenderHostPartRegistration {
+            origin: p.origin(),
+            name: "cables",
+            new: || Box::new(cables_component::CableMeshHost::default()),
+        },
+    );
     p.add(TextureBindingRegistration {
         origin: p.origin(),
         name: "cables.textures",

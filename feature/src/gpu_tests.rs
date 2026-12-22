@@ -6,7 +6,9 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytemuck::Zeroable;
-use cables_api::{CABLE_DEFINITIONS, CABLE_SPANS, CableDefinitionRow, CableSpan, CableSpans};
+use cables_api::{
+    CABLE_DEFINITIONS, CABLE_SPANS, CableDefinitionRow, CableMesh, CableSpan, CableSpans,
+};
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use helio_core::{
     BufferHandle, BufferKey, GpuCameraUniforms, PassContext, RenderGraph, RenderPass, ResourceKey,
@@ -14,6 +16,7 @@ use helio_core::{
 };
 use helio_frame_api::{color::SCENE_COLOR, gbuffer};
 use helio_mats::{MaterialBindingConfig, MaterialBindingMode, MaterialTextureBindings};
+use helio_mesh_api::{MESH_INDICES, MESH_VERTICES, PackedVertex};
 
 use crate::simulate::{CableStrands, strands};
 use crate::strands::{LINKS, POINTS, STATE_BYTES, STATE_HEADER, STATE_VECS};
@@ -78,6 +81,8 @@ impl RenderPass for Note {
 }
 
 struct Stage {
+    /// The meshes' vertex and index pools, when there are any.
+    pools: Vec<wgpu::Buffer>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     graph: RenderGraph,
@@ -135,6 +140,8 @@ fn buffer(device: &wgpu::Device, bytes: &[u8]) -> wgpu::Buffer {
         contents: bytes,
         usage: wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::UNIFORM
+            | wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::INDEX
             | wgpu::BufferUsages::COPY_SRC,
     })
 }
@@ -161,6 +168,7 @@ fn span(key: u64, from: Vec3, to: Vec3) -> CableSpan {
         to: to.to_array(),
         tube: false,
         lanes: 1,
+        mesh: None,
         windy: false,
     }
 }
@@ -241,6 +249,7 @@ impl Stage {
             definition_content: 1,
             spans: None,
             origin: DVec3::ZERO,
+            pools: Vec::new(),
             time: 0.0,
             frame: 0,
         };
@@ -277,10 +286,23 @@ impl Stage {
             row_bytes: rows.size(),
             content_generation: self.definition_content,
         };
-        let mut buffers = SceneBufferProjection::from_handles([
+        let pools = [MESH_VERTICES.key(), MESH_INDICES.key()]
+            .into_iter()
+            .zip(&self.pools)
+            .map(|(key, pool)| {
+                let handle = BufferHandle {
+                    buffer: pool.clone(),
+                    epoch: 0,
+                    row_bytes: pool.size(),
+                    content_generation: 1,
+                };
+                (key, handle)
+            });
+        let rows_of = [
             (CABLE_DEFINITIONS.key(), handle()),
             (BufferKey::of("cable_definition_sources"), handle()),
-        ]);
+        ];
+        let mut buffers = SceneBufferProjection::from_handles(rows_of.into_iter().chain(pools));
         let mut payloads = ScenePayloads::default();
         if let Some(spans) = &self.spans {
             payloads.insert(&CABLE_SPANS, spans.clone());
@@ -737,4 +759,180 @@ fn a_clipped_view_cuts_cables_at_its_plane() {
     }
     let half = stage.covered();
     assert!(half.abs_diff(whole / 2) <= whole / 50, "{half} of {whole}");
+}
+
+/// A mesh of `points` in the axes sideways, up and along, modelled along its
+/// axis `axis`, with something else before it in the pools.
+fn modelled(
+    axis: u32,
+    points: &[[f32; 3]],
+    indices: &[u32],
+) -> (Vec<PackedVertex>, Vec<u32>, CableMesh) {
+    let vertex = |[side, up, along]: [f32; 3]| {
+        // Up is y in the mesh, or z for one modelled along y; what is
+        // sideways completes a turn, never a mirror image.
+        let position = match axis {
+            0 => [along, up, side],
+            1 => [side, along, up],
+            _ => [-side, up, along],
+        };
+        PackedVertex::from_components(position, [0.0, 1.0, 0.0], [0.0; 2], [1.0, 0.0, 0.0], 1.0)
+    };
+    let other = [[9.0; 3]; 5];
+    let along = points.iter().map(|point| point[2]);
+    let (start, end) = along.fold((f32::MAX, f32::MIN), |(a, b), at| (a.min(at), b.max(at)));
+    let mesh = CableMesh {
+        first_index: 3,
+        index_count: indices.len() as u32,
+        base_vertex: other.len() as i32,
+        axis,
+        start,
+        length: end - start,
+        scale: 1.0,
+        copies: 1,
+    };
+    let vertices = other
+        .iter()
+        .chain(points)
+        .map(|&point| vertex(point))
+        .collect();
+    (vertices, [&[0, 1, 2], indices].concat(), mesh)
+}
+
+fn meshed(
+    stage: &mut Stage,
+    (vertices, indices, mesh): (Vec<PackedVertex>, Vec<u32>, CableMesh),
+    cable: CableSpan,
+) {
+    stage.pools = vec![
+        buffer(&stage.device, bytemuck::cast_slice(&vertices)),
+        buffer(&stage.device, bytemuck::cast_slice(&indices)),
+    ];
+    stage.publish(&[CableSpan {
+        tube: true,
+        mesh: Some(mesh),
+        ..cable
+    }]);
+    stage.frame(0.0);
+}
+
+/// A mesh of the tube's own shape draws what the tube does: it is bent along
+/// the same line, in the same directions, and four short ones make a long one.
+#[test]
+fn a_mesh_of_the_tubes_shape_draws_the_tube() {
+    let sagging = CableDefinitionRow {
+        droop: 0.3,
+        bundle_count: 2,
+        bundle_spacing: 1.5,
+        ..definition()
+    };
+    let cable = span(1, Vec3::new(-4.0, 1.0, 0.0), Vec3::new(4.0, 2.0, 0.0));
+    let settings = CableSettings::default();
+    let mut stage = Stage::new(
+        sagging,
+        &[CableSpan {
+            tube: true,
+            lanes: 2,
+            ..cable
+        }],
+    );
+    stage.frame(0.0);
+    let tube = [&stage.color, &stage.depth].map(|target| stage.picture(target));
+    let covered = stage.covered();
+    assert!(covered > 300, "{covered}");
+    for (axis, copies) in [(0, 1), (1, 4), (2, 4), (2, 1)] {
+        let (rings, sides) = (settings.segments / copies, settings.tube_sides);
+        let points: Vec<[f32; 3]> = (0..=rings)
+            .flat_map(|ring| (0..sides).map(move |side| (ring, side)))
+            .map(|(ring, side)| {
+                let angle = std::f32::consts::TAU * side as f32 / sides as f32;
+                [2.0 * angle.cos(), 2.0 * angle.sin(), 5.0 + ring as f32]
+            })
+            .collect();
+        let indices: Vec<u32> = (0..rings)
+            .flat_map(|ring| (0..sides).map(move |side| (ring, side)))
+            .flat_map(|(ring, side)| {
+                let at = |ring, side| ring * sides + side % sides;
+                let [a, b, c, d] = [
+                    at(ring, side),
+                    at(ring + 1, side),
+                    at(ring + 1, side + 1),
+                    at(ring, side + 1),
+                ];
+                [a, b, c, a, c, d]
+            })
+            .collect();
+        let mut mesh = modelled(axis, &points, &indices);
+        // Two units thick, drawn as the tube's half metre.
+        (mesh.2.scale, mesh.2.copies) = (0.25, copies);
+        meshed(&mut stage, mesh, CableSpan { lanes: 2, ..cable });
+        let drawn = [&stage.color, &stage.depth].map(|target| stage.picture(target));
+        let differing = |target: usize, same: fn(&[u8], &[u8]) -> bool| {
+            tube[target]
+                .chunks_exact(4)
+                .zip(drawn[target].chunks_exact(4))
+                .filter(|(a, b)| !same(a, b))
+                .count()
+        };
+        // The edges are the same lines up to rounding.
+        let edges = differing(0, |a, b| a == b);
+        let depth = differing(1, |a, b| {
+            let [a, b] = [a, b].map(|depth| f32::from_le_bytes(depth.try_into().unwrap()));
+            (a - b).abs() <= 1e-3 * a.max(b)
+        });
+        assert!(
+            edges <= covered / 100,
+            "axis {axis}, {copies} copies: {edges} of {covered} pixels"
+        );
+        assert!(
+            depth <= covered / 20,
+            "axis {axis}, {copies} copies: {depth} of {covered} depths"
+        );
+    }
+}
+
+/// A sail: a triangle that stands up from the cable at its start and comes
+/// down to it at its end. Two of them stand one after the other above it.
+#[test]
+fn copies_of_a_mesh_stand_upright_one_after_the_other() {
+    let sail = [[0.0, 0.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 3.0]];
+    for axis in 0..3 {
+        let mut stage = Stage::new(definition(), &[]);
+        let mut mesh = modelled(axis, &sail, &[0, 1, 2]);
+        (mesh.2.scale, mesh.2.copies) = (2.0, 2);
+        // 8 m at 6.4 pixels a metre: the ends are at 6.4 and 57.6.
+        meshed(&mut stage, mesh, span(1, Vec3::X * -4.0, Vec3::X * 4.0));
+        let depth: Vec<f32> = bytemuck::pod_collect_to_vec(&stage.picture(&stage.depth));
+        let height = |x: usize| {
+            let rows: Vec<usize> = (0..SIDE as usize)
+                .filter(|y| depth[y * SIDE as usize + x] > 0.0)
+                .collect();
+            assert!(
+                rows.iter().all(|&y| y < SIDE as usize / 2 + 1),
+                "axis {axis}: below the cable at {x}: {rows:?}"
+            );
+            rows.len() as f32 / 6.4
+        };
+        for (x, share) in [
+            (8, 0.0),
+            (19, 0.0),
+            (30, 0.0),
+            (34, 1.0),
+            (45, 1.0),
+            (55, 1.0),
+        ] {
+            let along = (x as f32 + 0.5 - 6.4) / 25.6 - share;
+            let expected = 2.0 * (1.0 - along);
+            assert!(
+                (height(x) - expected).abs() < 0.25,
+                "axis {axis}, {x}: {} not {expected}",
+                height(x)
+            );
+        }
+        assert_eq!(
+            [height(3), height(61)],
+            [0.0; 2],
+            "axis {axis}: past the ends"
+        );
+    }
 }

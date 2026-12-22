@@ -7,7 +7,8 @@ use helio_core::{BufferKey, PassContext, PrepareContext, RenderPass, Result as H
 
 use crate::CableSettings;
 use crate::strands::{
-    LINKS, POINTS, Plan, STATE_BYTES, STATE_HEADER, STATE_VECS, SpanRow, Strand, Strands,
+    LINKS, MeshCopy, MeshDraw, POINTS, Plan, STATE_BYTES, STATE_HEADER, STATE_VECS, SpanRow,
+    Strand, Strands,
 };
 
 /// Definition rows the shaders search (the join's packed capacity).
@@ -28,10 +29,14 @@ pub(crate) const STRANDS: &str = "cable_strands";
 pub(crate) struct CableStrands<'a> {
     pub spans: &'a wgpu::Buffer,
     pub state: &'a wgpu::Buffer,
-    /// The ribbons, then the tubes.
+    /// The ribbons, then the tubes, then the strands made of a mesh.
     pub strands: &'a wgpu::Buffer,
     pub ribbon_count: u32,
     pub tube_count: u32,
+    pub meshed_count: u32,
+    /// The copies of meshes along the last ([`MeshCopy`]), and their draws.
+    pub copies: &'a wgpu::Buffer,
+    pub draws: &'a [MeshDraw],
     /// Whether any of them is drawn somewhere else than last frame.
     pub moving: bool,
 }
@@ -108,7 +113,9 @@ impl Rows {
             label: Some(label),
             size,
             // COPY_SRC: the state is carried into a larger buffer.
+            // VERTEX: the copies of a mesh step with its instances.
             usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
@@ -139,6 +146,7 @@ struct Simulation {
     spans: Rows,
     state: Rows,
     list: Rows,
+    copies: Rows,
     /// The state before it grew, until its content is carried over.
     outgrown: Option<wgpu::Buffer>,
     /// Changes whenever the cables' depth can.
@@ -219,6 +227,11 @@ impl CableSimulatePass {
                     "Cable strands",
                     std::mem::size_of::<Strand>() as u64,
                 ),
+                copies: Rows::new(
+                    device,
+                    "Cable mesh copies",
+                    std::mem::size_of::<MeshCopy>() as u64,
+                ),
                 outgrown: None,
                 generation: 0,
                 moving: false,
@@ -275,6 +288,9 @@ impl RenderPass for CableSimulatePass {
                 strands: &sim.list.buffer,
                 ribbon_count: sim.strands.ribbons.len() as u32,
                 tube_count: sim.strands.tubes.len() as u32,
+                meshed_count: sim.strands.meshed.len() as u32,
+                copies: &sim.copies.buffer,
+                draws: &sim.strands.draws,
                 moving: sim.moving,
             },
             "CableSimulatePass",
@@ -298,8 +314,14 @@ impl RenderPass for CableSimulatePass {
             sim.spans.upload(ctx, &sim.strands.spans);
             sim.list.upload(
                 ctx,
-                &[sim.strands.ribbons.as_slice(), &sim.strands.tubes].concat(),
+                &[
+                    sim.strands.ribbons.as_slice(),
+                    &sim.strands.tubes,
+                    &sim.strands.meshed,
+                ]
+                .concat(),
             );
+            sim.copies.upload(ctx, &sim.strands.copies);
             if let Some(old) = sim
                 .state
                 .reserve(ctx.device, u64::from(sim.strands.slots()))
