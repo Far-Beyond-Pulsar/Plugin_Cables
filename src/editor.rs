@@ -7,7 +7,7 @@ use pulsar_reflection::{
     BoundPropertyEditor, PropertyEditorArgs, PropertyEditorFactory, PropertyWriteBack,
 };
 use ui::Sizable as _;
-use ui::button::{Button, ButtonVariants as _};
+use ui::button::{Button};
 
 struct ResetEditor {
     label: String,

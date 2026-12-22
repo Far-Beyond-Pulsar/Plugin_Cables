@@ -86,7 +86,7 @@ status = "unverified"
 [[pass]]
 crate = "helio-pass-cables"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "cable_definitions"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "cable_definition_sources", "cable_definitions"]
 owner = "helio-pass-cables"
 disposition = "keep: simulates the frame's cable spans on the GPU and draws them as ribbons, tubes or copies of a mesh with their definition rows, depth tested, writing depth and motion"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
