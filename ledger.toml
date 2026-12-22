@@ -104,3 +104,13 @@ disposition = "keep: binds a loaded tile texture into the cables naming it, thro
 target_contract = "SceneDB#84; 07-assets-and-runtime-lifecycle.md"
 test = "none: no test covers a cable's tile texture"
 status = "unverified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/cables/component/src/sync.rs"
+count = 9
+owner = "cables_component::sync"
+disposition = "keep: the cable pairing follows the journals and rebuilds only what changed"
+target_contract = ".agents/ECS.md"
+test = "none: no test names this row"
+status = "unverified"
