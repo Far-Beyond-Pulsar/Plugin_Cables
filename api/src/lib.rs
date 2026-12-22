@@ -42,10 +42,15 @@ pub const CABLE_DEFINITIONS: helio_core::BufferContract<CableDefinitionRow> =
 /// The most bundle lanes one tube cable draws.
 pub const MAX_BUNDLE_LANES: u32 = 64;
 
+/// Which cable a span is from frame to frame: its two connectors, whatever
+/// their positions. The simulation keeps a cable's motion under it.
+pub type CableKey = [u64; 2];
+
 /// One cable: the two connectors sharing `id`, in the frame's space (the
 /// world position minus the frame's origin).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CableSpan {
+    pub key: CableKey,
     pub id: u32,
     pub from: [f32; 3],
     pub to: [f32; 3],
@@ -54,6 +59,8 @@ pub struct CableSpan {
     pub tube: bool,
     /// Parallel strands, `1..=MAX_BUNDLE_LANES`.
     pub lanes: u32,
+    /// The definition's wind moves the cable, so it never comes to rest.
+    pub windy: bool,
 }
 
 /// The frame's cables ([`CABLE_SPANS`]): every pair of connectors that share

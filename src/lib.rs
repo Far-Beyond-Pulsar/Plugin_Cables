@@ -2,6 +2,9 @@
 
 pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
+#[cfg(feature = "editor")]
+mod editor;
+
 pub use cables_component;
 pub use cables_feature;
 

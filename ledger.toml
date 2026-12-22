@@ -64,9 +64,9 @@ status = "unverified"
 [[buffer]]
 key = "cable_definition_sources"
 producers = ["CableDefinitionSourceRow"]
-consumers = ["cables_component"]
+consumers = ["cables_component", "helio-pass-cables"]
 owner = "cables_component"
-disposition = "keep: one definition row per CableComponent, read by the cable join"
+disposition = "keep: one definition row per CableComponent, read by the cable join; the simulation watches its content to wake cables at rest"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
 test = "none: no test runs the cable join"
 status = "unverified"
@@ -88,9 +88,9 @@ crate = "helio-pass-cables"
 in_default_graph = false
 reads = ["cable_definitions"]
 owner = "helio-pass-cables"
-disposition = "keep: draws the frame's cable spans as ribbons and tubes with their definition rows, depth tested and writing depth"
+disposition = "keep: simulates the frame's cable spans on the GPU and draws them as ribbons and tubes with their definition rows, depth tested, writing depth and motion"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
-test = "none: plugins/vendor/cables/feature/src/render.rs tests only shader validation and layouts; no test renders a cable"
+test = "plugins/vendor/cables/feature/src/gpu_tests.rs (rest shape, reset, stretch, sleep, motion, depth, cut-out, clip)"
 status = "unverified"
 
 # ── Lifecycle call sites ────────────────────────────────────────

@@ -34,6 +34,42 @@ pub enum CableSurface {
     TileTexture,
 }
 
+/// How often a cable's simulation was started over: a number of its own type,
+/// so the properties panel shows it as the action it stands for (the plugin
+/// root's `editor`). Saved as the plain number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SimulationReset(pub u32);
+
+impl SimulationReset {
+    /// The value that starts the simulation over.
+    pub fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+const _: () = {
+    #[pulsar_reflection::pulsar_type(
+        serialize_json_with = reset_to_json,
+        deserialize_json_with = reset_from_json
+    )]
+    #[allow(dead_code)]
+    type Registered = SimulationReset;
+};
+
+fn reset_to_json(reset: &SimulationReset) -> pulsar_reflection::ReflectResult<serde_json::Value> {
+    Ok(reset.0.into())
+}
+
+fn reset_from_json(value: serde_json::Value) -> pulsar_reflection::ReflectResult<SimulationReset> {
+    serde_json::from_value(value.clone()).map_err(|_| {
+        pulsar_reflection::ReflectError::TypeMismatch {
+            expected: "a number of resets",
+            found: value.to_string(),
+        }
+    })
+}
+
 #[engine_class(category = "Rendering", clone, debug, serialize, deserialize)]
 #[category("Cable", category_color = "#D6A85A")]
 #[category("Simulation", category_color = "#74A8D8")]
@@ -84,13 +120,16 @@ pub struct CableComponent {
     /// Wind direction in world space. Zero uses the project's wind direction.
     #[property(category = "Simulation")]
     pub wind_direction: [f32; 3],
+    /// How hard the wind pushes, times the wind direction: at 1 the strongest
+    /// gust weighs as much as the cable.
     #[property(min = 0.0, max = 100.0, step = 0.01, category = "Simulation")]
     pub wind_strength: f32,
     #[property(min = 0.0, max = 100.0, step = 0.01, category = "Simulation")]
     pub wind_speed: f32,
-    /// Incrementing this restarts the GPU strand from a straight span.
-    #[property(min = 0.0, max = 4_294_967_295.0, step = 1.0, category = "Simulation")]
-    pub reset_revision: u32,
+    /// Another value starts the cable over from a straight span
+    /// ([`CableComponent::reset_simulation`]).
+    #[property(display_name = "Reset Simulation", category = "Simulation")]
+    pub reset_revision: SimulationReset,
 }
 
 /// The project settings new components of this kind take their texture
@@ -148,7 +187,7 @@ impl Default for CableComponent {
             wind_direction: [1.0, 0.0, 0.0],
             wind_strength: 0.0,
             wind_speed: 1.0,
-            reset_revision: 0,
+            reset_revision: SimulationReset::default(),
         }
     }
 }
@@ -168,10 +207,10 @@ impl CableComponent {
         (!path.is_empty()).then(|| std::path::PathBuf::from(path))
     }
 
-    /// Reset the next GPU simulation initialization to a straight span.
-    /// The feature observes this authored revision; it never reads state back.
-    pub fn reset_simulation(&mut self) {
-        self.reset_revision = self.reset_revision.wrapping_add(1);
+    /// Whether wind keeps this cable moving: one without comes to rest and
+    /// costs no simulation.
+    pub fn is_windy(&self) -> bool {
+        self.wind_strength > 0.0 && self.wind_speed > 0.0 && self.wind_direction != [0.0; 3]
     }
 
     /// Project the authored settings into the feature's GPU contract row.
@@ -194,7 +233,7 @@ impl CableComponent {
                 self.wind_direction[2],
                 self.wind_speed.max(0.0),
             ],
-            reset_revision: self.reset_revision,
+            reset_revision: self.reset_revision.0,
             texture_slot,
             color_rgba8: u32::from_le_bytes(
                 self.color
@@ -207,6 +246,17 @@ impl CableComponent {
 
 #[world_component]
 impl CableComponent {}
+
+#[pulsar_scenedb::component_methods]
+impl CableComponent {
+    /// Start the cable over: it is pulled straight, lets its sag out again and
+    /// swings to rest. The simulation observes the revision; nothing is read
+    /// back from it.
+    #[reflect_method(category = "Cable")]
+    pub fn reset_simulation(&mut self) {
+        self.reset_revision = self.reset_revision.next();
+    }
+}
 
 /// An endpoint whose transform is connected to the cable definition with the
 /// same nonzero ID. Two or more connectors can share an ID.
@@ -410,6 +460,42 @@ mod tests {
             .expect("the cutoff is saved");
         let loaded: CableComponent = serde_json::from_value(saved).unwrap();
         assert_eq!(loaded.alpha_cutoff, 0.5);
+    }
+
+    /// The revision is saved as the number it always was, and a reset is
+    /// another number.
+    #[test]
+    fn a_reset_is_saved_as_a_number_and_reaches_the_row() {
+        let mut saved = serde_json::to_value(CableComponent::default()).unwrap();
+        assert_eq!(saved["reset_revision"], serde_json::json!(0));
+        saved["reset_revision"] = serde_json::json!(u32::MAX);
+        let mut cable: CableComponent = serde_json::from_value(saved).unwrap();
+        assert_eq!(cable.gpu_row(0).reset_revision, u32::MAX);
+        cable.reset_simulation();
+        assert_eq!(cable.gpu_row(0).reset_revision, 0);
+        assert!(reset_from_json(serde_json::json!("again")).is_err());
+    }
+
+    #[test]
+    fn only_wind_that_blows_keeps_a_cable_awake() {
+        let blown = CableComponent {
+            wind_strength: 1.0,
+            ..Default::default()
+        };
+        assert!(blown.is_windy());
+        assert!(!CableComponent::default().is_windy());
+        for still in [
+            CableComponent {
+                wind_speed: 0.0,
+                ..blown.clone()
+            },
+            CableComponent {
+                wind_direction: [0.0; 3],
+                ..blown.clone()
+            },
+        ] {
+            assert!(!still.is_windy());
+        }
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub struct Pairing {
 struct Definition {
     tube: bool,
     lanes: u32,
+    windy: bool,
 }
 
 /// Pair the connectors of `world` by ID, relative to `origin`.
@@ -96,6 +97,7 @@ pub fn pair_cables(world: &World, origin: DVec3) -> Pairing {
             } else {
                 1
             },
+            windy: cable.is_windy(),
         };
         definitions
             .entry(cable.id)
@@ -143,17 +145,19 @@ pub fn pair_cables(world: &World, origin: DVec3) -> Pairing {
             });
             points.truncate(MAX_CONNECTORS_PER_ID);
         }
-        for (i, (_, from)) in points.iter().enumerate() {
-            for (_, to) in &points[i + 1..] {
+        for (i, (first, from)) in points.iter().enumerate() {
+            for (second, to) in &points[i + 1..] {
                 if pairing.spans.0.len() == MAX_SPANS {
                     return pairing;
                 }
                 pairing.spans.0.push(CableSpan {
+                    key: [*first, *second],
                     id,
                     from: *from,
                     to: *to,
                     tube: definition.tube,
                     lanes: definition.lanes,
+                    windy: definition.windy,
                 });
             }
         }

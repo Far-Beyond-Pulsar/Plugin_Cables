@@ -12,7 +12,8 @@ autoexamples = false
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 default = []
-editor = []
+# The properties panel's reset button. A game links the root without it.
+editor = ["dep:gpui-ce", "dep:ui", "dep:pulsar_reflection", "pulsar_reflection/prims-gpui"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
@@ -25,6 +26,9 @@ helio_component = { workspace = true }
 pulsar_settings = { workspace = true }
 # The renderer config the cable settings go into.
 helio = { workspace = true }
+gpui-ce = { workspace = true, optional = true }
+ui = { workspace = true, optional = true }
+pulsar_reflection = { workspace = true, optional = true }
 
 [lints]
 workspace = true

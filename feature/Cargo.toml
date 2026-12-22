@@ -12,12 +12,14 @@ helio-feature-api = { workspace = true }
 helio-frame-api = { workspace = true }
 helio-settings = { workspace = true }
 pulsar_scenedb = { workspace = true }
+glam = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 helio-mats = { workspace = true }
 wgpu = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+half = "2"
 naga = { version = "30", features = ["wgsl-in"] }
 pollster = "0.4"
 
