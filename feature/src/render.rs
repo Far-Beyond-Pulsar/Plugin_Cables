@@ -153,11 +153,7 @@ fn storage_entry(
     }
 }
 
-fn uniform_entry(
-    binding: u32,
-    size: u64,
-    stage: wgpu::ShaderStages,
-) -> wgpu::BindGroupLayoutEntry {
+fn uniform_entry(binding: u32, size: u64, stage: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: stage,
@@ -273,7 +269,11 @@ impl CableRenderPass {
                 uniform_entry(0, std::mem::size_of::<CableUniforms>() as u64, v),
                 storage_entry(1, true, v),
                 // The prelude's `Camera`: the whole camera uniform.
-                uniform_entry(2, std::mem::size_of::<helio_core::GpuCameraUniforms>() as u64, v),
+                uniform_entry(
+                    2,
+                    std::mem::size_of::<helio_core::GpuCameraUniforms>() as u64,
+                    v,
+                ),
                 storage_entry(3, true, v),
                 storage_entry(4, true, v),
             ],
@@ -387,7 +387,13 @@ impl CableRenderPass {
             ribbon_pipeline: pipeline("GPU cable ribbons", &layout, "vs_ribbon", fragment, true),
             tube_pipeline: pipeline("GPU cable tubes", &layout, "vs_tube", fragment, true),
             debug_pipeline: (!feedback).then(|| {
-                pipeline("Cable diagnostics view", &debug_layout, "vs_debug", "fs_debug", false)
+                pipeline(
+                    "Cable diagnostics view",
+                    &debug_layout,
+                    "vs_debug",
+                    "fs_debug",
+                    false,
+                )
             }),
             bind_group_layout,
             texture_binding,
@@ -442,9 +448,7 @@ impl CableRenderPass {
         }
         if dropped && !self.overflow_reported {
             self.overflow_reported = true;
-            tracing::warn!(
-                "cables: more than {most} strands in a list; the rest are not drawn"
-            );
+            tracing::warn!("cables: more than {most} strands in a list; the rest are not drawn");
         }
         let mut grew = self.ribbons.reserve(ctx.device, ribbons.len());
         grew |= self.tubes.reserve(ctx.device, tubes.len());
@@ -478,7 +482,8 @@ impl RenderPass for CableRenderPass {
         self.rows_live = scene.holds_rows("cable_definition_sources");
         // A cable debug view runs the pass without rows so it can say so (the
         // feedback pass has no debug view).
-        self.rows_live || (self.role == helio_mats::ProgramRole::Shading && is_cable_view(self.debug_mode))
+        self.rows_live
+            || (self.role == helio_mats::ProgramRole::Shading && is_cable_view(self.debug_mode))
     }
 
     fn set_debug_mode(&mut self, mode: u32) {
@@ -498,9 +503,10 @@ impl RenderPass for CableRenderPass {
 
     fn reads(&self) -> &'static [&'static str] {
         match self.role {
-            helio_mats::ProgramRole::Shading => {
-                &[helio_frame_api::color::SCENE_COLOR, helio_frame_api::gbuffer::DEPTH]
-            }
+            helio_mats::ProgramRole::Shading => &[
+                helio_frame_api::color::SCENE_COLOR,
+                helio_frame_api::gbuffer::DEPTH,
+            ],
             // The frame's depth, final at the feedback slot; no colour.
             helio_mats::ProgramRole::Feedback => &[helio_frame_api::gbuffer::DEPTH],
         }
@@ -508,9 +514,10 @@ impl RenderPass for CableRenderPass {
 
     fn writes(&self) -> &'static [&'static str] {
         match self.role {
-            helio_mats::ProgramRole::Shading => {
-                &[helio_frame_api::color::SCENE_COLOR, helio_frame_api::gbuffer::DEPTH]
-            }
+            helio_mats::ProgramRole::Shading => &[
+                helio_frame_api::color::SCENE_COLOR,
+                helio_frame_api::gbuffer::DEPTH,
+            ],
             // The feedback pass writes nothing the frame holds.
             helio_mats::ProgramRole::Feedback => &[],
         }
@@ -548,10 +555,12 @@ impl RenderPass for CableRenderPass {
             });
         }
         let scene_color = resources
-            .get(helio_core::ResourceKey::new(helio_frame_api::color::SCENE_COLOR))
+            .get(helio_core::ResourceKey::new(
+                helio_frame_api::color::SCENE_COLOR,
+            ))
             .unwrap_or(target);
-        let attachments = storage.retain_boxed_slice(Box::new([Some(
-            wgpu::RenderPassColorAttachment {
+        let attachments =
+            storage.retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
                 view: scene_color,
                 depth_slice: None,
                 resolve_target: None,
@@ -559,8 +568,7 @@ impl RenderPass for CableRenderPass {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
-            },
-        )]));
+            })]));
         Some(wgpu::RenderPassDescriptor {
             label: Some("Cable overlay"),
             color_attachments: attachments,
@@ -579,10 +587,13 @@ impl RenderPass for CableRenderPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        self.definition_count = ctx.scene_buffers.get(CABLE_DEFINITIONS.key()).map_or(0, |h| {
-            (h.buffer.size() / std::mem::size_of::<cables_api::CableDefinitionRow>() as u64)
-                .min(u64::from(MAX_DEFINITIONS)) as u32
-        });
+        self.definition_count = ctx
+            .scene_buffers
+            .get(CABLE_DEFINITIONS.key())
+            .map_or(0, |h| {
+                (h.buffer.size() / std::mem::size_of::<cables_api::CableDefinitionRow>() as u64)
+                    .min(u64::from(MAX_DEFINITIONS)) as u32
+            });
 
         // The publisher replaces the payload only when it changed, so an
         // unchanged pointer means unchanged lists.
@@ -705,11 +716,12 @@ impl RenderPass for CableRenderPass {
                     ctx.depth,
                 );
             }
-            self.texture_bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Cable material texture bindings"),
-                layout: &self.texture_bind_group_layout,
-                entries: &entries,
-            }));
+            self.texture_bind_group =
+                Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Cable material texture bindings"),
+                    layout: &self.texture_bind_group_layout,
+                    entries: &entries,
+                }));
             self.texture_version = Some(bound);
         }
         if feedback {
@@ -725,7 +737,13 @@ impl RenderPass for CableRenderPass {
             helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
         }
         pass.set_bind_group(0, self.bind_group.as_ref().expect("bind group built"), &[]);
-        pass.set_bind_group(1, self.texture_bind_group.as_ref().expect("texture group built"), &[]);
+        pass.set_bind_group(
+            1,
+            self.texture_bind_group
+                .as_ref()
+                .expect("texture group built"),
+            &[],
+        );
         if self.ribbon_count > 0 {
             pass.set_pipeline(&self.ribbon_pipeline);
             pass.draw(0..self.settings.segments * 6, 0..self.ribbon_count);
@@ -738,7 +756,6 @@ impl RenderPass for CableRenderPass {
         Ok(())
     }
 }
-
 
 /// The draw shader as the GPU compiles it, before the texture table's size is
 /// fixed: the shared constants spliced in and the prelude (the one `Camera`)
@@ -815,10 +832,20 @@ mod tests {
     /// WebGPU's expanded bindings.
     #[test]
     fn both_programs_validate_in_both_tiers() {
-        for mode in [MaterialBindingMode::BindingArray, MaterialBindingMode::Expanded] {
-            let binding = MaterialBindingConfig { mode, max_textures: 4 };
+        for mode in [
+            MaterialBindingMode::BindingArray,
+            MaterialBindingMode::Expanded,
+        ] {
+            let binding = MaterialBindingConfig {
+                mode,
+                max_textures: 4,
+            };
             for role in [ProgramRole::Shading, ProgramRole::Feedback] {
-                validate(&cable_shader_source(binding, CableSettings::default(), role));
+                validate(&cable_shader_source(
+                    binding,
+                    CableSettings::default(),
+                    role,
+                ));
             }
         }
     }
@@ -870,8 +897,9 @@ mod tests {
         let ribbons = filled(bytemuck::cast_slice(&[ribbon]), storage);
         let tubes = filled(bytemuck::cast_slice(&[ribbon]), storage);
         // World space is clip space: the ribbon lies in the z = 0.5 plane.
-        const IDENTITY: [f32; 16] =
-            [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        const IDENTITY: [f32; 16] = [
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+        ];
         let camera = helio_core::GpuCameraUniforms {
             view: IDENTITY,
             view_proj: IDENTITY,
@@ -902,7 +930,11 @@ mod tests {
         let target = |format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -976,12 +1008,21 @@ mod tests {
                     rows_per_image: None,
                 },
             },
-            wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
         );
         queue.submit([encoder.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let mapped = readback.slice(..).get_mapped_range().expect("mapped readback");
+        let mapped = readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped readback");
         mapped.chunks_exact(4).filter(|pixel| pixel[0] != 0).count()
     }
 
@@ -992,10 +1033,25 @@ mod tests {
     #[test]
     fn a_ribbon_is_cut_out_at_its_definitions_alpha() {
         let covered = ribbon_pixels(0.4, 0.3);
-        assert!((1600..=2100).contains(&covered), "{covered} pixels under a lower cutoff");
-        assert_eq!(ribbon_pixels(0.4, 0.5), 0, "an alpha under the cutoff is cut out");
-        assert_eq!(ribbon_pixels(0.6, 0.5), covered, "the default cutoff draws 0.6");
-        assert_eq!(ribbon_pixels(1.0, 1.0), covered, "an opaque tint is always drawn");
+        assert!(
+            (1600..=2100).contains(&covered),
+            "{covered} pixels under a lower cutoff"
+        );
+        assert_eq!(
+            ribbon_pixels(0.4, 0.5),
+            0,
+            "an alpha under the cutoff is cut out"
+        );
+        assert_eq!(
+            ribbon_pixels(0.6, 0.5),
+            covered,
+            "the default cutoff draws 0.6"
+        );
+        assert_eq!(
+            ribbon_pixels(1.0, 1.0),
+            covered,
+            "an opaque tint is always drawn"
+        );
     }
 
     /// `cables.wgsl` reads the definition by word.

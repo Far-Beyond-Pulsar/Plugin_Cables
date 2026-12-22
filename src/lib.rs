@@ -32,16 +32,20 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         .class::<cables_component::CableComponent>(ClassSpec::default())
         .class::<cables_component::CableConnectorComponent>(ClassSpec::default());
 
-    p.add(engine_backend::subsystems::render::RenderFeatureRegistration {
-        origin: p.origin(),
-        features: cables_component::render_features,
-        configure: configure_renderer,
-    });
+    p.add(
+        engine_backend::subsystems::render::RenderFeatureRegistration {
+            origin: p.origin(),
+            features: cables_component::render_features,
+            configure: configure_renderer,
+        },
+    );
     // The project's `cables` settings group.
-    p.add(pulsar_settings::project::rendering::SettingsGroupRegistration {
-        origin: p.origin(),
-        group: &cables_feature::CABLES,
-    });
+    p.add(
+        pulsar_settings::project::rendering::SettingsGroupRegistration {
+            origin: p.origin(),
+            group: &cables_feature::CABLES,
+        },
+    );
     p.add(engine_backend::scene::helio_bridge::SceneRowsRegistration {
         origin: p.origin(),
         name: "cables.rows",
