@@ -25,7 +25,7 @@ fn wanted(cable: &CableComponent) -> Option<&str> {
 }
 
 /// What a cable's component entity asks for now.
-fn asked(world: &World, instance: Entity) -> Option<&OwnedGeometryWant> {
+pub(crate) fn asked(world: &World, instance: Entity) -> Option<&OwnedGeometryWant> {
     world.get::<OwnedGeometryWants>(instance)?.0.first()
 }
 

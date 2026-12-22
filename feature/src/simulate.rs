@@ -2,6 +2,8 @@
 //! host paired, once a frame before anything is drawn, and publishes where
 //! they are ([`CableStrands`]) to whatever draws them.
 
+use std::ops::Range;
+
 use cables_api::{CABLE_DEFINITIONS, CABLE_SPANS};
 use helio_core::{BufferKey, PassContext, PrepareContext, RenderPass, Result as HelioResult};
 
@@ -31,6 +33,8 @@ pub(crate) struct CableStrands<'a> {
     pub state: &'a wgpu::Buffer,
     /// The ribbons, then the tubes, then the strands made of a mesh.
     pub strands: &'a wgpu::Buffer,
+    /// Each span's definition row, as its first word, or `u32::MAX`.
+    pub span_definitions: &'a wgpu::Buffer,
     pub ribbon_count: u32,
     pub tube_count: u32,
     pub meshed_count: u32,
@@ -79,6 +83,22 @@ fn simulate_wgsl() -> String {
     include_str!("simulate.wgsl").replace("// @common", &state_wgsl())
 }
 
+fn resolve_wgsl() -> String {
+    include_str!("cables_resolve.wgsl").replace("// @common", &state_wgsl())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ResolveUniforms {
+    span_count: u32,
+    definition_count: u32,
+    _pad: [u32; 2],
+}
+
+/// What the definition rows were resolved against: their buffer, epoch,
+/// content generation and the rows searched.
+type ResolvedAgainst = Option<(wgpu::Buffer, u64, u64, u32)>;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SimUniforms {
@@ -96,6 +116,33 @@ struct Rows {
     stride: u64,
     capacity: u64,
     buffer: wgpu::Buffer,
+    /// What [`Self::upload`] last left in the buffer. It goes where the buffer
+    /// does (a rebuilt graph swaps both).
+    written: Vec<u8>,
+}
+
+/// Brings `written` up to `rows`, rows of `stride` bytes, and returns the byte
+/// ranges that differ: one for each run of rows that do. Rows past the end of
+/// `rows` stay as they were.
+fn differing(written: &mut Vec<u8>, rows: &[u8], stride: usize) -> Vec<Range<usize>> {
+    let mut writes: Vec<Range<usize>> = Vec::new();
+    for (i, row) in rows.chunks(stride).enumerate() {
+        let at = i * stride..i * stride + row.len();
+        if written.get(at.clone()) == Some(row) {
+            continue;
+        }
+        match writes.last_mut() {
+            Some(run) if run.end == at.start => run.end = at.end,
+            _ => writes.push(at),
+        }
+    }
+    if written.len() < rows.len() {
+        written.resize(rows.len(), 0);
+    }
+    for run in &writes {
+        written[run.clone()].copy_from_slice(&rows[run.clone()]);
+    }
+    writes
 }
 
 impl Rows {
@@ -105,6 +152,7 @@ impl Rows {
             stride,
             capacity: MIN_ROWS,
             buffer: Self::allocate(device, label, MIN_ROWS * stride),
+            written: Vec::new(),
         }
     }
 
@@ -129,13 +177,16 @@ impl Rows {
         }
         self.capacity = count.next_power_of_two();
         let grown = Self::allocate(device, self.label, self.capacity * self.stride);
+        // The new buffer holds none of it.
+        self.written.clear();
         Some(std::mem::replace(&mut self.buffer, grown))
     }
 
     fn upload<T: bytemuck::Pod>(&mut self, ctx: &PrepareContext, rows: &[T]) {
         self.reserve(ctx.device, rows.len() as u64);
-        if !rows.is_empty() {
-            ctx.write_buffer(&self.buffer, 0, bytemuck::cast_slice(rows));
+        let bytes: &[u8] = bytemuck::cast_slice(rows);
+        for run in differing(&mut self.written, bytes, self.stride as usize) {
+            ctx.write_buffer(&self.buffer, run.start as u64, &bytes[run]);
         }
     }
 }
@@ -147,6 +198,13 @@ struct Simulation {
     state: Rows,
     list: Rows,
     copies: Rows,
+    /// Each span's definition row, written by `cables_resolve.wgsl`.
+    definitions: Rows,
+    /// The spans' cable IDs the rows were resolved for, or are about to be.
+    ids: Vec<u32>,
+    /// The IDs or the rows changed since the last resolve.
+    unresolved: bool,
+    resolved_against: ResolvedAgainst,
     /// The state before it grew, until its content is carried over.
     outgrown: Option<wgpu::Buffer>,
     /// Changes whenever the cables' depth can.
@@ -164,7 +222,11 @@ pub struct CableSimulatePass {
     settings: CableSettings,
     overflow_reported: bool,
     plan: Plan,
-    bound: Option<([wgpu::Buffer; 3], wgpu::BindGroup)>,
+    bound: Option<([wgpu::Buffer; 4], wgpu::BindGroup)>,
+    resolve: helio_core::shader::DeferredCompute,
+    resolve_layout: wgpu::BindGroupLayout,
+    resolve_uniforms: wgpu::Buffer,
+    resolve_bound: Option<([wgpu::Buffer; 3], wgpu::BindGroup)>,
 }
 
 impl CableSimulatePass {
@@ -187,8 +249,39 @@ impl CableSimulatePass {
                 entry(1, storage(true)),
                 entry(2, storage(true)),
                 entry(3, storage(false)),
+                entry(4, storage(true)),
             ],
         });
+        let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Cable resolve bindings"),
+            entries: &[
+                entry(0, wgpu::BufferBindingType::Uniform),
+                entry(1, storage(true)),
+                entry(2, storage(true)),
+                entry(3, storage(false)),
+            ],
+        });
+        let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Cable definition resolve"),
+            source: wgpu::ShaderSource::Wgsl(resolve_wgsl().into()),
+        });
+        let resolve_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Cable resolve layout"),
+                bind_group_layouts: &[Some(&resolve_layout)],
+                immediate_size: 0,
+            });
+        let resolve = helio_core::shader::create_compute_pipeline_deferred(
+            device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some("Cable definition resolve"),
+                layout: Some(&resolve_pipeline_layout),
+                module: &resolve_shader,
+                entry_point: Some("resolve_spans"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Cable simulation"),
             source: wgpu::ShaderSource::Wgsl(simulate_wgsl().into()),
@@ -232,6 +325,14 @@ impl CableSimulatePass {
                     "Cable mesh copies",
                     std::mem::size_of::<MeshCopy>() as u64,
                 ),
+                definitions: Rows::new(
+                    device,
+                    "Cable span definitions",
+                    std::mem::size_of::<u32>() as u64,
+                ),
+                ids: Vec::new(),
+                unresolved: true,
+                resolved_against: None,
                 outgrown: None,
                 generation: 0,
                 moving: false,
@@ -240,6 +341,15 @@ impl CableSimulatePass {
             overflow_reported: false,
             plan: Plan::default(),
             bound: None,
+            resolve,
+            resolve_layout,
+            resolve_uniforms: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Cable resolve uniforms"),
+                size: std::mem::size_of::<ResolveUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            resolve_bound: None,
         }
     }
 }
@@ -273,6 +383,7 @@ impl RenderPass for CableSimulatePass {
         // The strand lists follow this graph's settings.
         self.simulation.strands.invalidate();
         self.bound = None;
+        self.resolve_bound = None;
         true
     }
 
@@ -286,6 +397,7 @@ impl RenderPass for CableSimulatePass {
                 spans: &sim.spans.buffer,
                 state: &sim.state.buffer,
                 strands: &sim.list.buffer,
+                span_definitions: &sim.definitions.buffer,
                 ribbon_count: sim.strands.ribbons.len() as u32,
                 tube_count: sim.strands.tubes.len() as u32,
                 meshed_count: sim.strands.meshed.len() as u32,
@@ -322,6 +434,14 @@ impl RenderPass for CableSimulatePass {
                 .concat(),
             );
             sim.copies.upload(ctx, &sim.strands.copies);
+            let ids = sim.strands.spans.iter().map(|span| span.id);
+            if !ids.clone().eq(sim.ids.iter().copied()) {
+                sim.ids = ids.collect();
+                sim.unresolved = true;
+            }
+            // Never shorter than the spans; a grown one holds nothing.
+            let rows = sim.strands.spans.len() as u64;
+            sim.unresolved |= sim.definitions.reserve(ctx.device, rows).is_some();
             if let Some(old) = sim
                 .state
                 .reserve(ctx.device, u64::from(sim.strands.slots()))
@@ -343,6 +463,33 @@ impl RenderPass for CableSimulatePass {
             .map_or(0, |handle| {
                 handle.content_generation ^ handle.epoch.rotate_left(32)
             });
+        let count = definition_count(ctx.scene_buffers);
+        let against: ResolvedAgainst =
+            ctx.scene_buffers
+                .get(CABLE_DEFINITIONS.key())
+                .map(|handle| {
+                    (
+                        handle.buffer.clone(),
+                        handle.epoch,
+                        handle.content_generation,
+                        count,
+                    )
+                });
+        if against != sim.resolved_against {
+            sim.unresolved = true;
+            sim.resolved_against = against;
+        }
+        if sim.unresolved && !sim.strands.spans.is_empty() {
+            ctx.write_buffer(
+                &self.resolve_uniforms,
+                0,
+                bytemuck::bytes_of(&ResolveUniforms {
+                    span_count: sim.strands.spans.len() as u32,
+                    definition_count: count,
+                    _pad: [0; 2],
+                }),
+            );
+        }
         self.plan = sim
             .strands
             .plan(definitions, ctx.world_origin, ctx.time_delta);
@@ -374,6 +521,36 @@ impl RenderPass for CableSimulatePass {
         let Some(definitions) = ctx.scene_buffers.get(CABLE_DEFINITIONS.key()) else {
             return Ok(());
         };
+        // Ahead of the simulation, which reads the rows.
+        if sim.unresolved && !sim.strands.spans.is_empty() {
+            let key = [
+                definitions.buffer.clone(),
+                sim.spans.buffer.clone(),
+                sim.definitions.buffer.clone(),
+            ];
+            if self.resolve_bound.as_ref().map(|(key, _)| key) != Some(&key) {
+                let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Cable resolve bindings"),
+                    layout: &self.resolve_layout,
+                    entries: &[
+                        crate::render::entry(0, &self.resolve_uniforms),
+                        crate::render::entry(1, &key[0]),
+                        crate::render::entry(2, &key[1]),
+                        crate::render::entry(3, &key[2]),
+                    ],
+                });
+                self.resolve_bound = Some((key, group));
+            }
+            let (_, group) = self.resolve_bound.as_ref().expect("bound above");
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Cable definition resolve"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.resolve);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups((sim.strands.spans.len() as u32).div_ceil(64), 1, 1);
+            sim.unresolved = false;
+        }
         if !self.plan.run {
             return Ok(());
         }
@@ -381,6 +558,7 @@ impl RenderPass for CableSimulatePass {
             definitions.buffer.clone(),
             sim.spans.buffer.clone(),
             sim.state.buffer.clone(),
+            sim.definitions.buffer.clone(),
         ];
         if self.bound.as_ref().map(|(key, _)| key) != Some(&key) {
             let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -391,6 +569,7 @@ impl RenderPass for CableSimulatePass {
                     crate::render::entry(1, &key[0]),
                     crate::render::entry(2, &key[1]),
                     crate::render::entry(3, &key[2]),
+                    crate::render::entry(4, &key[3]),
                 ],
             });
             self.bound = Some((key, group));
@@ -411,6 +590,73 @@ impl RenderPass for CableSimulatePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cables_api::{CableSpan, CableSpans};
+    use glam::DVec3;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_resolve_validates_and_no_other_program_searches() {
+        let source = resolve_wgsl();
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("the shader parses: {}", e.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("the shader validates");
+        assert_eq!(std::mem::size_of::<ResolveUniforms>(), 16);
+        for other in [
+            simulate_wgsl(),
+            include_str!("cables.wgsl").to_owned(),
+            state_wgsl(),
+        ] {
+            assert!(!other.contains("find_definition"));
+        }
+    }
+
+    /// One end of one cable among many moves: what reaches the GPU is that
+    /// cable's span row.
+    #[test]
+    fn one_moving_cable_uploads_only_its_span_row() {
+        let span = |key: u64, height: f32| CableSpan {
+            key: [key, key + 1],
+            id: 1,
+            from: [key as f32, 0.0, 0.0],
+            to: [key as f32, height, 0.0],
+            tube: key % 4 == 0,
+            lanes: 1,
+            mesh: None,
+            windy: false,
+        };
+        let mut spans: Vec<CableSpan> = (0..1000).map(|i| span(i * 2, 1.0)).collect();
+        let mut strands = Strands::default();
+        let mut mirrors = [Vec::new(), Vec::new(), Vec::new()];
+        let mut upload = |spans: &[CableSpan]| {
+            let payload = Some(Arc::new(CableSpans(spans.to_vec())));
+            assert!(strands.update(payload, DVec3::ZERO, 65_536));
+            let list = [strands.ribbons.as_slice(), &strands.tubes, &strands.meshed].concat();
+            [
+                (
+                    bytemuck::cast_slice::<_, u8>(&strands.spans),
+                    size_of_val(&strands.spans[0]),
+                ),
+                (bytemuck::cast_slice(&list), size_of_val(&list[0])),
+                (bytemuck::cast_slice(&strands.copies), size_of::<MeshCopy>()),
+            ]
+            .into_iter()
+            .zip(&mut mirrors)
+            .map(|((bytes, stride), mirror)| {
+                let writes = differing(mirror, bytes, stride);
+                assert_eq!(mirror, bytes, "as a whole upload would leave it");
+                writes.iter().map(Range::len).sum::<usize>()
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(upload(&spans), [1000 * 48, 1000 * 8, 0]);
+        spans[500] = span(1000, 2.0);
+        assert_eq!(upload(&spans), [48, 0, 0]);
+    }
 
     #[test]
     fn the_simulation_validates_as_compiled() {

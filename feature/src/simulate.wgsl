@@ -21,6 +21,8 @@ struct SimUniforms {
 @group(0) @binding(1) var<storage, read> definition_words: array<u32>;
 @group(0) @binding(2) var<storage, read> spans: array<Span>;
 @group(0) @binding(3) var<storage, read_write> state: array<vec4<u32>>;
+// Each cable's definition row (`cables_resolve.wgsl`).
+@group(0) @binding(4) var<storage, read> span_definitions: array<u32>;
 
 // @common
 
@@ -106,7 +108,7 @@ fn solve_links(force: ptr<function, array<f32, LINKS>>) -> f32 {
 fn simulate(@builtin(global_invocation_id) invocation: vec3<u32>) {
     if invocation.x >= u.span_count { return; }
     let span = spans[invocation.x];
-    let d = find_definition(span.id);
+    let d = span_definitions[invocation.x];
     if d == 0xffffffffu { return; }
     let base = span.slot * STATE_VECS;
     let chord = span.end - span.start;

@@ -1,7 +1,5 @@
 // What the simulation (`simulate.wgsl`) keeps of a cable and the drawing
-// (`cables.wgsl`) reads. The including shader declares `spans`, `state` and
-// `definition_words`, and calls the count of definition rows
-// `u.definition_count`.
+// (`cables.wgsl`) reads.
 
 // One cable (`SpanRow` in `strands.rs`): its ends in the frame's space.
 struct Span {
@@ -27,15 +25,3 @@ struct Span {
 // Points are kept from an end, so a cable at rest needs no run when the
 // frame's origin follows the camera. Integers and floats share the words, so
 // they are held as integers: a float store may flush a small integer to zero.
-
-// The packed definition row of `id` (the join keeps enabled definitions in the
-// leading rows), or 0xffffffff.
-fn find_definition(id: u32) -> u32 {
-    for (var k = 0u; k < u.definition_count; k++) {
-        let d = k * DEFINITION_WORDS;
-        if (definition_words[d] == id && definition_words[d + 1u] != 0u) {
-            return d;
-        }
-    }
-    return 0xffffffffu;
-}

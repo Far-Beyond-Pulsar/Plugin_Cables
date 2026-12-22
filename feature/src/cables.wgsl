@@ -13,6 +13,8 @@ enable wgpu_binding_array;
 @group(0) @binding(3) var<storage, read> strands: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> spans: array<Span>;
 @group(0) @binding(5) var<storage, read> state: array<vec4<u32>>;
+// Each cable's definition row (`cables_resolve.wgsl`), by span.
+@group(0) @binding(6) var<storage, read> span_definitions: array<u32>;
 //!declare scene_texture_table(1, 0)
 // The feedback pass's (`CableRenderPass::feedback`; the drawing program drops
 // these three, `helio_mats::without_texture_demand`): the mip each table slot is
@@ -40,12 +42,14 @@ struct VertexOut {
 // One cable strand: its cable and which strand of a bundle it is.
 struct Strand {
     span: Span,
+    // The span's row.
+    row: u32,
     lane: u32,
 };
 
 fn ribbon_strand(i: u32) -> Strand {
     let row = strands[i];
-    return Strand(spans[row.x], row.y);
+    return Strand(spans[row.x], row.x, row.y);
 }
 
 fn tube_strand(i: u32) -> Strand {
@@ -158,7 +162,7 @@ fn station_at(strand: Strand, definition: u32, t: f32, bundled: bool) -> Station
 
 // The strand's definition, or 0xffffffff when it draws nothing.
 fn strand_definition(strand: Strand, bundled: bool) -> u32 {
-    let definition = find_definition(strand.span.id);
+    let definition = span_definitions[strand.row];
     if (definition == 0xffffffffu) { return definition; }
     let lanes = select(1u, clamp(definition_words[definition + 3u], 1u, BUNDLE_LANES), bundled);
     return select(definition, 0xffffffffu, strand.lane >= lanes);
