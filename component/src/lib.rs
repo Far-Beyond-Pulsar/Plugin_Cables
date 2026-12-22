@@ -62,6 +62,11 @@ pub struct CableComponent {
     pub surface: CableSurface,
     #[property(category = "Appearance")]
     pub color: [f32; 4],
+    /// The alpha a texel (the texture's times the color's) needs to be drawn.
+    /// A lower one is cut out: cables write depth, so they are never blended
+    /// over what is behind them. 0 draws every texel, 1 only opaque ones.
+    #[property(min = 0.0, max = 1.0, step = 0.01, category = "Appearance")]
+    pub alpha_cutoff: f32,
     /// Runtime binding for `tile_texture`; populated by the texture asset
     /// lifecycle and deliberately excluded from serialized scene data.
     #[serde(skip)]
@@ -134,6 +139,7 @@ impl Default for CableComponent {
             tile_texture: TextureSrc::default(),
             surface: CableSurface::TileTexture,
             color: [0.58, 0.52, 0.42, 1.0],
+            alpha_cutoff: 0.5,
             tile_image: Default::default(),
             radius: 0.025,
             bundle_count: 1,
@@ -190,7 +196,7 @@ impl CableComponent {
             color_rgba8: u32::from_le_bytes(
                 self.color.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8),
             ),
-            _padding: 0,
+            alpha_cutoff: self.alpha_cutoff.clamp(0.0, 1.0),
         }
     }
 }
@@ -250,7 +256,7 @@ pub struct CableDefinitionSourceRow {
     #[gpu]
     pub color_rgba8: u32,
     #[gpu]
-    pub _padding: u32,
+    pub alpha_cutoff: f32,
 }
 
 impl CableDefinitionSourceRow {
@@ -377,4 +383,25 @@ pub fn row_derivation(
 /// The cable plugin's Helio render feature set.
 pub fn render_features() -> helio_feature_api::FeatureSet {
     helio_feature_api::FeatureSet::new().with(cables_feature::CablesFeature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scene_saved_before_the_alpha_cutoff_keeps_half() {
+        let mut saved = serde_json::to_value(CableComponent::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("alpha_cutoff").expect("the cutoff is saved");
+        let loaded: CableComponent = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.alpha_cutoff, 0.5);
+    }
+
+    #[test]
+    fn the_authored_alpha_cutoff_reaches_the_source_row() {
+        for (authored, drawn) in [(0.0, 0.0), (0.25, 0.25), (1.0, 1.0), (-3.0, 0.0), (7.0, 1.0)] {
+            let cable = CableComponent { alpha_cutoff: authored, ..Default::default() };
+            assert_eq!(CableDefinitionSourceRow::of(&cable, 0).alpha_cutoff, drawn, "{authored}");
+        }
+    }
 }

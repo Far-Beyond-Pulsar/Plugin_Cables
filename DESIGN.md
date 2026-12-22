@@ -27,8 +27,10 @@ pairing, the definition GPU rows and the render feature.
   instanced draw. Cables are opaque scene geometry: the pass tests against
   the scene depth (reverse-Z, nearer wins) so meshes occlude cables, and
   writes depth so later passes (billboards, particles, fog) see them; a
-  see-through texel (alpha below 0.5) is cut out rather than blended. The vertex stage generates the geometry and looks up the
-  cable's definition row by ID.
+  see-through texel (alpha below the definition's **Alpha Cutoff**, 0.5 unless
+  authored) is cut out rather than blended. Soft, blended cables would need
+  their own pass without depth writes; there is none. The vertex stage
+  generates the geometry and looks up the cable's definition row by ID.
 
 ## AAA comparison and scale
 

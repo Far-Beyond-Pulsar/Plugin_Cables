@@ -24,6 +24,7 @@ struct VertexOut {
     @location(0) color: vec4<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) texture_index: u32,
+    @location(3) @interpolate(flat) alpha_cutoff: f32,
 };
 
 // One cable strand: the two ends in the frame's space, which strand of a
@@ -77,6 +78,7 @@ fn dead_vertex() -> VertexOut {
     out.color = vec4<f32>(0.0);
     out.uv = vec2<f32>(0.0);
     out.texture_index = 0xffffffffu;
+    out.alpha_cutoff = 1.0;
     return out;
 }
 
@@ -139,6 +141,7 @@ fn emit(segment: u32, face: u32, corner: u32, strand: Instance, tube: bool) -> V
     out.color = unpack4x8unorm(definition_words[definition + 14u]);
     out.uv = vec2<f32>(t * span, side * 0.5 + 0.5);
     out.texture_index = definition_words[definition + 13u];
+    out.alpha_cutoff = fword(definition_words[definition + 15u]);
     return out;
 }
 
@@ -283,8 +286,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     let lit = texel * in.color;
     // Opaque geometry that writes depth: a see-through texel (a tiled texture's
-    // alpha, a thin cable edge) is cut out, not blended over the depth.
-    if (lit.a < 0.5) { discard; }
+    // alpha, a thin cable edge) is cut out at the definition's cutoff, not
+    // blended over the depth.
+    if (lit.a < in.alpha_cutoff) { discard; }
     return lit;
 }
 
@@ -296,11 +300,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 // frame's depth, which at the feedback slot does not yet hold the cables
 // (they draw in the overlay phase), so a cable behind another cable still
 // notes. The guard goes first, in uniform control flow (it takes a derivative).
-// A tint under half opaque is cut out whatever the image holds (`fs_main`).
+// A tint under the cutoff is cut out whatever the image holds (`fs_main`).
 @fragment
 fn fs_feedback(in: VertexOut) {
     if !texture_feedback_visible(in.clip) { discard; }
-    if in.texture_index != 0xffffffffu && in.color.a >= 0.5 {
+    if in.texture_index != 0xffffffffu && in.color.a >= in.alpha_cutoff {
         _ = sample_cable_texture(in.texture_index, in.uv);
     }
 }

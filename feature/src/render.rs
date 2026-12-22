@@ -822,4 +822,187 @@ mod tests {
             }
         }
     }
+
+    /// How many pixels of a 64 by 64 target a ribbon across the view covers,
+    /// for a tint of `alpha` and a definition cut out at `cutoff`. Draws with
+    /// the pass's own pipeline and bind group layouts; no texture (slot
+    /// `u32::MAX`), so the tint's alpha is the texel's.
+    fn ribbon_pixels(alpha: f32, cutoff: f32) -> usize {
+        const SIZE: u32 = 64;
+        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(gpu.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .expect("GPU adapter required");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("GPU device");
+        let binding = MaterialBindingConfig {
+            mode: MaterialBindingMode::Expanded,
+            max_textures: 1,
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let pass = CableRenderPass::new(&device, binding, format, CableSettings::default());
+
+        let filled = |bytes: &[u8], usage| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: bytes.len() as u64,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, bytes);
+            buffer
+        };
+        let storage = wgpu::BufferUsages::STORAGE;
+        let uniform = wgpu::BufferUsages::UNIFORM;
+        let definition = cables_api::CableDefinitionRow {
+            id: 7,
+            enabled: 1,
+            bundle_count: 1,
+            radius: 0.5,
+            texture_slot: u32::MAX,
+            color_rgba8: u32::from_le_bytes([255, 255, 255, (alpha * 255.0).round() as u8]),
+            alpha_cutoff: cutoff,
+            ..Default::default()
+        };
+        let definitions = filled(bytemuck::bytes_of(&definition), storage);
+        let ribbon = instance([-0.9, 0.0, 0.5], [0.9, 0.0, 0.5], 0, definition.id);
+        let ribbons = filled(bytemuck::cast_slice(&[ribbon]), storage);
+        let tubes = filled(bytemuck::cast_slice(&[ribbon]), storage);
+        // World space is clip space: the ribbon lies in the z = 0.5 plane.
+        const IDENTITY: [f32; 16] =
+            [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let camera = helio_core::GpuCameraUniforms {
+            view: IDENTITY,
+            view_proj: IDENTITY,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let camera = filled(bytemuck::bytes_of(&camera), uniform);
+        let uniforms = CableUniforms {
+            definition_count: 1,
+            frame: 0,
+            flags: 0,
+            ribbon_count: 1,
+            tube_count: 0,
+            _pad: 0,
+            viewport: [SIZE as f32; 2],
+        };
+        let uniforms = filled(bytemuck::bytes_of(&uniforms), uniform);
+        let rows = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pass.bind_group_layout,
+            entries: &[
+                entry(0, &uniforms),
+                entry(1, &definitions),
+                entry(2, &camera),
+                entry(3, &ribbons),
+                entry(4, &tubes),
+            ],
+        });
+        let target = |format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
+        let image = view(&target(format, wgpu::TextureUsages::TEXTURE_BINDING));
+        let sampler = device.create_sampler(&Default::default());
+        let table_words = filled(&[0; 16], storage);
+        let views = [&image];
+        let mut entries = Vec::new();
+        binding.append_bind_group_entries(
+            &mut entries,
+            0,
+            &views,
+            &sampler,
+            &table_words,
+            &table_words,
+        );
+        let textures = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pass.texture_bind_group_layout,
+            entries: &entries,
+        });
+        let color = target(format, attachment | wgpu::TextureUsages::COPY_SRC);
+        let depth = target(wgpu::TextureFormat::Depth32Float, attachment);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(SIZE * SIZE * 4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut draw = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view(&color),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view(&depth),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            draw.set_pipeline(&pass.ribbon_pipeline);
+            draw.set_bind_group(0, &rows, &[]);
+            draw.set_bind_group(1, &textures, &[]);
+            draw.draw(0..pass.settings.segments * 6, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            color.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SIZE * 4),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let mapped = readback.slice(..).get_mapped_range().expect("mapped readback");
+        mapped.chunks_exact(4).filter(|pixel| pixel[0] != 0).count()
+    }
+
+    /// The definition's cutoff decides what is drawn: the same tint is drawn
+    /// under a lower cutoff and cut out under a higher one. The ribbon is 1.8
+    /// by 1 of a 2 by 2 view, so it covers 0.45 of the 4096 pixels.
+    /// Requires a GPU adapter; absence is a failure, never a silent pass.
+    #[test]
+    fn a_ribbon_is_cut_out_at_its_definitions_alpha() {
+        let covered = ribbon_pixels(0.4, 0.3);
+        assert!((1600..=2100).contains(&covered), "{covered} pixels under a lower cutoff");
+        assert_eq!(ribbon_pixels(0.4, 0.5), 0, "an alpha under the cutoff is cut out");
+        assert_eq!(ribbon_pixels(0.6, 0.5), covered, "the default cutoff draws 0.6");
+        assert_eq!(ribbon_pixels(1.0, 1.0), covered, "an opaque tint is always drawn");
+    }
+
+    /// `cables.wgsl` reads the definition by word.
+    #[test]
+    fn the_shader_reads_the_cutoff_where_the_row_holds_it() {
+        let word = std::mem::offset_of!(cables_api::CableDefinitionRow, alpha_cutoff) / 4;
+        let read = format!("out.alpha_cutoff = fword(definition_words[definition + {word}u]);");
+        assert!(include_str!("cables.wgsl").contains(&read), "{read}");
+    }
 }

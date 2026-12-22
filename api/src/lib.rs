@@ -29,7 +29,9 @@ pub struct CableDefinitionRow {
     pub reset_revision: u32,
     pub texture_slot: u32,
     pub color_rgba8: u32,
-    pub _padding: u32,
+    /// The alpha a texel (the texture's times the tint's) needs to be drawn,
+    /// `0..=1`: a lower one is cut out.
+    pub alpha_cutoff: f32,
 }
 
 /// GPU buffer contract for the enabled cable definitions, packed into the
