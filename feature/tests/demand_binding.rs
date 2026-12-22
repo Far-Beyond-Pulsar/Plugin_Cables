@@ -8,7 +8,7 @@
 //! programs validate in both binding tiers (`render.rs`'s tests, which compose
 //! the real programs).
 
-use helio_mats::{declared_demand_binding, MaterialBindingConfig, MaterialBindingMode};
+use helio_mats::{MaterialBindingConfig, MaterialBindingMode, declared_demand_binding};
 
 fn binding_of(source: &str, name: &str) -> Option<u32> {
     let line = source.lines().find(|line| line.contains(name))?;
@@ -19,18 +19,42 @@ fn binding_of(source: &str, name: &str) -> Option<u32> {
 #[test]
 fn cables_declares_the_feedback_bindings_where_the_layout_binds_them() {
     let source = include_str!("../src/cables.wgsl");
-    let bindless = MaterialBindingConfig { mode: MaterialBindingMode::BindingArray, max_textures: 4 };
-    let expanded = MaterialBindingConfig { mode: MaterialBindingMode::Expanded, max_textures: 4 };
+    let bindless = MaterialBindingConfig {
+        mode: MaterialBindingMode::BindingArray,
+        max_textures: 4,
+    };
+    let expanded = MaterialBindingConfig {
+        mode: MaterialBindingMode::Expanded,
+        max_textures: 4,
+    };
     let written = bindless.lower_scene_texture_table(source);
     // As written (the binding-array form).
-    assert_eq!(declared_demand_binding(&written), Some((1, bindless.demand_binding(0))));
-    assert_eq!(binding_of(&written, "var texture_feedback_depth:"), Some(bindless.feedback_depth_binding(0)));
-    assert_eq!(binding_of(&written, "var<storage, read> texture_feedback:"), Some(bindless.feedback_params_binding(0)));
+    assert_eq!(
+        declared_demand_binding(&written),
+        Some((1, bindless.demand_binding(0)))
+    );
+    assert_eq!(
+        binding_of(&written, "var texture_feedback_depth:"),
+        Some(bindless.feedback_depth_binding(0))
+    );
+    assert_eq!(
+        binding_of(&written, "var<storage, read> texture_feedback:"),
+        Some(bindless.feedback_params_binding(0))
+    );
     // Lowered for the expanded table, the declarations move with the layout.
     let lowered = expanded.lower_scene_texture_table(source);
-    assert_eq!(declared_demand_binding(&lowered), Some((1, expanded.demand_binding(0))));
-    assert_eq!(binding_of(&lowered, "var texture_feedback_depth:"), Some(expanded.feedback_depth_binding(0)));
-    assert_eq!(binding_of(&lowered, "var<storage, read> texture_feedback:"), Some(expanded.feedback_params_binding(0)));
+    assert_eq!(
+        declared_demand_binding(&lowered),
+        Some((1, expanded.demand_binding(0)))
+    );
+    assert_eq!(
+        binding_of(&lowered, "var texture_feedback_depth:"),
+        Some(expanded.feedback_depth_binding(0))
+    );
+    assert_eq!(
+        binding_of(&lowered, "var<storage, read> texture_feedback:"),
+        Some(expanded.feedback_params_binding(0))
+    );
 }
 
 #[test]

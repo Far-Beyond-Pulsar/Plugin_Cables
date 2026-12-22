@@ -19,6 +19,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
+pollster = "0.4"
 
 [lints]
 workspace = true

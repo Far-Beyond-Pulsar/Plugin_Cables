@@ -62,6 +62,11 @@ pub struct CableComponent {
     pub surface: CableSurface,
     #[property(category = "Appearance")]
     pub color: [f32; 4],
+    /// The alpha a texel (the texture's times the color's) needs to be drawn.
+    /// A lower one is cut out: cables write depth, so they are never blended
+    /// over what is behind them. 0 draws every texel, 1 only opaque ones.
+    #[property(min = 0.0, max = 1.0, step = 0.01, category = "Appearance")]
+    pub alpha_cutoff: f32,
     /// Runtime binding for `tile_texture`; populated by the texture asset
     /// lifecycle and deliberately excluded from serialized scene data.
     #[serde(skip)]
@@ -134,6 +139,7 @@ impl Default for CableComponent {
             tile_texture: TextureSrc::default(),
             surface: CableSurface::TileTexture,
             color: [0.58, 0.52, 0.42, 1.0],
+            alpha_cutoff: 0.5,
             tile_image: Default::default(),
             radius: 0.025,
             bundle_count: 1,
@@ -152,7 +158,10 @@ impl CableComponent {
         if let Some(reference) = self.tile_texture.asset_ref() {
             let root = std::path::PathBuf::from(engine_state::get_project_path()?);
             let index = engine_fs::open_project_file_index(&root).ok().flatten()?;
-            let path = index.path_for_asset_id_kind("texture", reference.as_str()).ok().flatten()?;
+            let path = index
+                .path_for_asset_id_kind("texture", reference.as_str())
+                .ok()
+                .flatten()?;
             return Some(root.join(path));
         }
         let path = self.tile_texture.legacy_path()?.trim();
@@ -188,9 +197,10 @@ impl CableComponent {
             reset_revision: self.reset_revision,
             texture_slot,
             color_rgba8: u32::from_le_bytes(
-                self.color.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8),
+                self.color
+                    .map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8),
             ),
-            _padding: 0,
+            alpha_cutoff: self.alpha_cutoff.clamp(0.0, 1.0),
         }
     }
 }
@@ -212,7 +222,10 @@ pub struct CableConnectorComponent {
 
 impl Default for CableConnectorComponent {
     fn default() -> Self {
-        Self { id: 1, enabled: true }
+        Self {
+            id: 1,
+            enabled: true,
+        }
     }
 }
 
@@ -250,7 +263,7 @@ pub struct CableDefinitionSourceRow {
     #[gpu]
     pub color_rgba8: u32,
     #[gpu]
-    pub _padding: u32,
+    pub alpha_cutoff: f32,
 }
 
 impl CableDefinitionSourceRow {
@@ -288,20 +301,22 @@ fn definition_clear(mirror: &GpuMirrorHandle, row: u32) {
     pulsar_scenedb::gpu::clear_derived_row::<CableDefinitionSourceRow>(mirror, row);
 }
 
-fn collect_cable_handles(
-    value: *const (),
-    out: &mut Vec<pulsar_scenedb::handle_ledger::HandleId>,
-) {
+fn collect_cable_handles(value: *const (), out: &mut Vec<pulsar_scenedb::handle_ledger::HandleId>) {
     // SAFETY: SceneDB calls this for the CableComponent attachment only.
     let cable = unsafe { &*(value as *const CableComponent) };
     let path = cable.tile_path();
-    let path = path.as_deref().and_then(std::path::Path::to_str).unwrap_or_default();
+    let path = path
+        .as_deref()
+        .and_then(std::path::Path::to_str)
+        .unwrap_or_default();
     helio_component::texture_assets::collect_texture(path, out);
 }
 
 /// Resolve the authored tile texture through the shared texture asset flow.
 pub fn bind_cable_texture(cable: &mut CableComponent, view: &pulsar_scenedb::AssetView) {
-    let Some(path) = cable.tile_path() else { return; };
+    let Some(path) = cable.tile_path() else {
+        return;
+    };
     helio_component::texture_assets::bind_texture(
         &mut cable.tile_image,
         &path.to_string_lossy(),
@@ -361,20 +376,60 @@ pub fn row_derivation(
         device,
         "CableDefinitionRows",
         keys,
-        vec![RowTable::new(
-            "Cable Definition Rows",
-            BufferKey::of("cable_definitions"),
-            BufferKey::of("cable_definition_sources"),
-            std::mem::size_of::<CableDefinitionSourceRow>() as u64,
-            (std::mem::size_of::<CableDefinitionSourceRow>() / 4) as u32,
-            0,
-        )
-        .packed(CAPACITY)
-        .gated_on(ENABLED_WORD)],
+        vec![
+            RowTable::new(
+                "Cable Definition Rows",
+                BufferKey::of("cable_definitions"),
+                BufferKey::of("cable_definition_sources"),
+                std::mem::size_of::<CableDefinitionSourceRow>() as u64,
+                (std::mem::size_of::<CableDefinitionSourceRow>() / 4) as u32,
+                0,
+            )
+            .packed(CAPACITY)
+            .gated_on(ENABLED_WORD),
+        ],
     ))
 }
 
 /// The cable plugin's Helio render feature set.
 pub fn render_features() -> helio_feature_api::FeatureSet {
     helio_feature_api::FeatureSet::new().with(cables_feature::CablesFeature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scene_saved_before_the_alpha_cutoff_keeps_half() {
+        let mut saved = serde_json::to_value(CableComponent::default()).unwrap();
+        saved
+            .as_object_mut()
+            .unwrap()
+            .remove("alpha_cutoff")
+            .expect("the cutoff is saved");
+        let loaded: CableComponent = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.alpha_cutoff, 0.5);
+    }
+
+    #[test]
+    fn the_authored_alpha_cutoff_reaches_the_source_row() {
+        for (authored, drawn) in [
+            (0.0, 0.0),
+            (0.25, 0.25),
+            (1.0, 1.0),
+            (-3.0, 0.0),
+            (7.0, 1.0),
+        ] {
+            let cable = CableComponent {
+                alpha_cutoff: authored,
+                ..Default::default()
+            };
+            assert_eq!(
+                CableDefinitionSourceRow::of(&cable, 0).alpha_cutoff,
+                drawn,
+                "{authored}"
+            );
+        }
+    }
 }
