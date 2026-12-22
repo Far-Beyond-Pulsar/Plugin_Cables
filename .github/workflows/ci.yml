@@ -40,6 +40,9 @@ env:
   # No debuginfo: the test binaries link the whole renderer.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # The implementation libraries the engine loads at run time (`just test-crate` in Pulsar-Native):
+  # a test run alone does not build them, and they must come from the same package selection.
+  IMPL: -p profiling_impl -p scenedb_impl -p pulsar_workspace_hack --features scenedb_impl/gpu
 
 jobs:
   check:
@@ -151,4 +154,6 @@ jobs:
         timeout-minutes: 60
         run: |
           # shellcheck disable=SC2086 # one -p per word
-          cargo nextest run --profile ci $PACKAGES $ROOT_FEATURES --no-fail-fast --no-tests=pass
+          cargo build $IMPL $PACKAGES $ROOT_FEATURES --lib
+          # shellcheck disable=SC2086 # one -p per word
+          cargo nextest run --profile ci $IMPL $PACKAGES $ROOT_FEATURES --no-fail-fast --no-tests=pass

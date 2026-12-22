@@ -1,0 +1,463 @@
+//! The cables' motion on the GPU: [`CableSimulatePass`] moves every cable the
+//! host paired, once a frame before anything is drawn, and publishes where
+//! they are ([`CableStrands`]) to whatever draws them.
+
+use cables_api::{CABLE_DEFINITIONS, CABLE_SPANS};
+use helio_core::{BufferKey, PassContext, PrepareContext, RenderPass, Result as HelioResult};
+
+use crate::CableSettings;
+use crate::strands::{
+    LINKS, MeshCopy, MeshDraw, POINTS, Plan, STATE_BYTES, STATE_HEADER, STATE_VECS, SpanRow,
+    Strand, Strands,
+};
+
+/// Definition rows the shaders search (the join's packed capacity).
+const MAX_DEFINITIONS: u32 = 256;
+/// Cables and strands the buffers start with room for; they double.
+const MIN_ROWS: u64 = 64;
+/// Cables one workgroup moves (`simulate.wgsl`'s workgroup size).
+const CABLES_PER_GROUP: u32 = 32;
+/// The buffer the enabled definitions are joined from: it changes when a
+/// definition does.
+const DEFINITION_SOURCES: &str = "cable_definition_sources";
+/// The resource a reader of [`strands`] declares.
+pub(crate) const STRANDS: &str = "cable_strands";
+
+/// The frame's cables as [`CableSimulatePass`] leaves them, for the passes
+/// that draw them.
+#[derive(Clone, Copy)]
+pub(crate) struct CableStrands<'a> {
+    pub spans: &'a wgpu::Buffer,
+    pub state: &'a wgpu::Buffer,
+    /// The ribbons, then the tubes, then the strands made of a mesh.
+    pub strands: &'a wgpu::Buffer,
+    pub ribbon_count: u32,
+    pub tube_count: u32,
+    pub meshed_count: u32,
+    /// The copies of meshes along the last ([`MeshCopy`]), and their draws.
+    pub copies: &'a wgpu::Buffer,
+    pub draws: &'a [MeshDraw],
+    /// Whether any of them is drawn somewhere else than last frame.
+    pub moving: bool,
+}
+
+/// Where [`CableStrands`] is published.
+pub(crate) const fn strands<'a>() -> helio_core::ResourceKey<CableStrands<'a>> {
+    helio_core::ResourceKey::new(STRANDS)
+}
+
+/// How many rows of the joined definitions the shaders search.
+pub(crate) fn definition_count(buffers: &helio_core::SceneBufferProjection) -> u32 {
+    buffers.get(CABLE_DEFINITIONS.key()).map_or(0, |handle| {
+        (handle.buffer.size() / std::mem::size_of::<cables_api::CableDefinitionRow>() as u64)
+            .min(u64::from(MAX_DEFINITIONS)) as u32
+    })
+}
+
+/// The WGSL both programs share: the state's layout, from the Rust constants
+/// so the two languages cannot drift, and its reading (`strand_state.wgsl`).
+pub(crate) fn state_wgsl() -> String {
+    format!(
+        "const DEFINITION_WORDS: u32 = {}u;\n\
+         const LINKS: u32 = {LINKS}u;\n\
+         const POINTS: u32 = {POINTS}u;\n\
+         const STATE_VECS: u32 = {STATE_VECS}u;\n\
+         const STATE_POSITIONS: u32 = {}u;\n\
+         const STATE_VELOCITIES: u32 = {}u;\n\
+         const STATE_DRAWN: u32 = {}u;\n\
+         fn fword(word: u32) -> f32 {{ return bitcast<f32>(word); }}\n\
+         {}",
+        std::mem::size_of::<cables_api::CableDefinitionRow>() / 4,
+        STATE_HEADER,
+        STATE_HEADER + POINTS,
+        STATE_HEADER + 2 * POINTS,
+        include_str!("strand_state.wgsl"),
+    )
+}
+
+fn simulate_wgsl() -> String {
+    include_str!("simulate.wgsl").replace("// @common", &state_wgsl())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SimUniforms {
+    origin_shift: [f32; 3],
+    step: f32,
+    time: f32,
+    steps: u32,
+    span_count: u32,
+    definition_count: u32,
+}
+
+/// A GPU list of rows that doubles when it runs out.
+struct Rows {
+    label: &'static str,
+    stride: u64,
+    capacity: u64,
+    buffer: wgpu::Buffer,
+}
+
+impl Rows {
+    fn new(device: &wgpu::Device, label: &'static str, stride: u64) -> Self {
+        Self {
+            label,
+            stride,
+            capacity: MIN_ROWS,
+            buffer: Self::allocate(device, label, MIN_ROWS * stride),
+        }
+    }
+
+    fn allocate(device: &wgpu::Device, label: &'static str, size: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            // COPY_SRC: the state is carried into a larger buffer.
+            // VERTEX: the copies of a mesh step with its instances.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Makes room for `count` rows; answers the buffer it replaced.
+    fn reserve(&mut self, device: &wgpu::Device, count: u64) -> Option<wgpu::Buffer> {
+        if count <= self.capacity {
+            return None;
+        }
+        self.capacity = count.next_power_of_two();
+        let grown = Self::allocate(device, self.label, self.capacity * self.stride);
+        Some(std::mem::replace(&mut self.buffer, grown))
+    }
+
+    fn upload<T: bytemuck::Pod>(&mut self, ctx: &PrepareContext, rows: &[T]) {
+        self.reserve(ctx.device, rows.len() as u64);
+        if !rows.is_empty() {
+            ctx.write_buffer(&self.buffer, 0, bytemuck::cast_slice(rows));
+        }
+    }
+}
+
+/// What outlives a rebuilt graph: the cables and where they are.
+struct Simulation {
+    strands: Strands,
+    spans: Rows,
+    state: Rows,
+    list: Rows,
+    copies: Rows,
+    /// The state before it grew, until its content is carried over.
+    outgrown: Option<wgpu::Buffer>,
+    /// Changes whenever the cables' depth can.
+    generation: u64,
+    moving: bool,
+}
+
+/// Moves the frame's cables ([`CABLE_SPANS`]) and publishes them
+/// ([`CableStrands`]). The simulation is the frame's, whatever views draw it.
+pub struct CableSimulatePass {
+    pipeline: helio_core::shader::DeferredCompute,
+    layout: wgpu::BindGroupLayout,
+    uniforms: wgpu::Buffer,
+    simulation: Simulation,
+    settings: CableSettings,
+    overflow_reported: bool,
+    plan: Plan,
+    bound: Option<([wgpu::Buffer; 3], wgpu::BindGroup)>,
+}
+
+impl CableSimulatePass {
+    pub fn new(device: &wgpu::Device, settings: CableSettings) -> Self {
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Cable simulation bindings"),
+            entries: &[
+                entry(0, wgpu::BufferBindingType::Uniform),
+                entry(1, storage(true)),
+                entry(2, storage(true)),
+                entry(3, storage(false)),
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Cable simulation"),
+            source: wgpu::ShaderSource::Wgsl(simulate_wgsl().into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Cable simulation layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = helio_core::shader::create_compute_pipeline_deferred(
+            device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some("Cable simulation"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("simulate"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
+        Self {
+            pipeline,
+            layout,
+            uniforms: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Cable simulation uniforms"),
+                size: std::mem::size_of::<SimUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            simulation: Simulation {
+                strands: Strands::default(),
+                spans: Rows::new(device, "Cable spans", std::mem::size_of::<SpanRow>() as u64),
+                state: Rows::new(device, "Cable simulation state", STATE_BYTES),
+                list: Rows::new(
+                    device,
+                    "Cable strands",
+                    std::mem::size_of::<Strand>() as u64,
+                ),
+                copies: Rows::new(
+                    device,
+                    "Cable mesh copies",
+                    std::mem::size_of::<MeshCopy>() as u64,
+                ),
+                outgrown: None,
+                generation: 0,
+                moving: false,
+            },
+            settings,
+            overflow_reported: false,
+            plan: Plan::default(),
+            bound: None,
+        }
+    }
+}
+
+impl RenderPass for CableSimulatePass {
+    fn name(&self) -> &'static str {
+        "CableSimulatePass"
+    }
+
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        &["cable_definitions", DEFINITION_SOURCES]
+    }
+
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        scene.holds_rows(DEFINITION_SOURCES)
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        builder.read("cable_definitions");
+        builder.write_buffer(STRANDS);
+        builder.write_buffer(helio_core::resource_keys::DEPTH_DRAW_SIGNATURE);
+    }
+
+    /// A rebuilt graph (a resize, a changed setting) keeps its cables where
+    /// they swing.
+    fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
+        let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
+            return false;
+        };
+        std::mem::swap(&mut self.simulation, &mut previous.simulation);
+        // The strand lists follow this graph's settings.
+        self.simulation.strands.invalidate();
+        self.bound = None;
+        true
+    }
+
+    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+        // SAFETY: the buffers are the pass's own, which outlives the frame;
+        // `publish(&self)` cannot say so (as `ObjectBatchPass::publish`).
+        let sim: &'a Simulation = unsafe { std::mem::transmute(&self.simulation) };
+        frame.write(
+            strands(),
+            CableStrands {
+                spans: &sim.spans.buffer,
+                state: &sim.state.buffer,
+                strands: &sim.list.buffer,
+                ribbon_count: sim.strands.ribbons.len() as u32,
+                tube_count: sim.strands.tubes.len() as u32,
+                meshed_count: sim.strands.meshed.len() as u32,
+                copies: &sim.copies.buffer,
+                draws: &sim.strands.draws,
+                moving: sim.moving,
+            },
+            "CableSimulatePass",
+        );
+        // Cables move with neither the camera nor a scene row changing, and
+        // they are in the depth: a pyramid of it is stale once they have.
+        helio_core::resource_keys::fold_depth_draw_signature(
+            frame,
+            sim.generation,
+            "CableSimulatePass",
+        );
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let sim = &mut self.simulation;
+        let spans = ctx.scene_buffers.payload(&CABLE_SPANS);
+        if sim
+            .strands
+            .update(spans, ctx.world_origin, self.settings.max_strands)
+        {
+            sim.spans.upload(ctx, &sim.strands.spans);
+            sim.list.upload(
+                ctx,
+                &[
+                    sim.strands.ribbons.as_slice(),
+                    &sim.strands.tubes,
+                    &sim.strands.meshed,
+                ]
+                .concat(),
+            );
+            sim.copies.upload(ctx, &sim.strands.copies);
+            if let Some(old) = sim
+                .state
+                .reserve(ctx.device, u64::from(sim.strands.slots()))
+            {
+                sim.outgrown.get_or_insert(old);
+            }
+            sim.generation += 1;
+            if sim.strands.dropped && !self.overflow_reported {
+                self.overflow_reported = true;
+                tracing::warn!(
+                    "cables: more than {} strands in a list; the rest are not drawn",
+                    self.settings.max_strands
+                );
+            }
+        }
+        let definitions = [BufferKey::of(DEFINITION_SOURCES), CABLE_DEFINITIONS.key()]
+            .into_iter()
+            .find_map(|key| ctx.scene_buffers.get(key))
+            .map_or(0, |handle| {
+                handle.content_generation ^ handle.epoch.rotate_left(32)
+            });
+        self.plan = sim
+            .strands
+            .plan(definitions, ctx.world_origin, ctx.time_delta);
+        sim.moving = self.plan.moving;
+        if self.plan.run {
+            sim.generation += 1;
+            ctx.write_buffer(
+                &self.uniforms,
+                0,
+                bytemuck::bytes_of(&SimUniforms {
+                    origin_shift: self.plan.origin_shift.to_array(),
+                    step: self.plan.step,
+                    time: ctx.time,
+                    steps: self.plan.steps,
+                    span_count: sim.strands.spans.len() as u32,
+                    definition_count: definition_count(ctx.scene_buffers),
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let sim = &mut self.simulation;
+        let mut cmds = ctx.compute_cmds();
+        if let Some(old) = sim.outgrown.take() {
+            cmds.copy_buffer_to_buffer(&old, 0, &sim.state.buffer, 0, old.size());
+        }
+        let Some(definitions) = ctx.scene_buffers.get(CABLE_DEFINITIONS.key()) else {
+            return Ok(());
+        };
+        if !self.plan.run {
+            return Ok(());
+        }
+        let key = [
+            definitions.buffer.clone(),
+            sim.spans.buffer.clone(),
+            sim.state.buffer.clone(),
+        ];
+        if self.bound.as_ref().map(|(key, _)| key) != Some(&key) {
+            let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Cable simulation bindings"),
+                layout: &self.layout,
+                entries: &[
+                    crate::render::entry(0, &self.uniforms),
+                    crate::render::entry(1, &key[0]),
+                    crate::render::entry(2, &key[1]),
+                    crate::render::entry(3, &key[2]),
+                ],
+            });
+            self.bound = Some((key, group));
+        }
+        let (_, group) = self.bound.as_ref().expect("bound above");
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Cable simulation"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, group, &[]);
+        let cables = sim.strands.spans.len() as u32;
+        pass.dispatch_workgroups(cables.div_ceil(CABLES_PER_GROUP), 1, 1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_simulation_validates_as_compiled() {
+        let source = simulate_wgsl();
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("the shader parses: {}", e.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("the shader validates");
+        // The records as WGSL lays them out.
+        assert_eq!(std::mem::size_of::<SimUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<SpanRow>(), 48);
+        assert!(source.contains(&format!("@workgroup_size({CABLES_PER_GROUP})")));
+    }
+
+    /// `simulate.wgsl` reads the definition by word.
+    #[test]
+    fn the_simulation_reads_the_definition_where_the_row_holds_it() {
+        use cables_api::CableDefinitionRow as Row;
+        let source = include_str!("simulate.wgsl");
+        for (offset, read) in [
+            (
+                std::mem::offset_of!(Row, droop),
+                "let authored = clamp(fword(definition_words[d + {}u])",
+            ),
+            (
+                std::mem::offset_of!(Row, reset_revision),
+                "let revision = definition_words[d + {}u];",
+            ),
+            (
+                std::mem::offset_of!(Row, wind_strength),
+                "* (max(fword(definition_words[d + {}u]), 0.0) * GRAVITY)",
+            ),
+            (
+                std::mem::offset_of!(Row, wind_direction_speed),
+                "vec3<u32>(\n        definition_words[d + {}u],",
+            ),
+            (
+                std::mem::offset_of!(Row, wind_direction_speed) + 12,
+                "let gust_speed = max(fword(definition_words[d + {}u]), 0.0);",
+            ),
+        ] {
+            let read = read.replace("{}", &(offset / 4).to_string());
+            assert!(source.contains(&read), "{read}");
+        }
+    }
+}

@@ -1,17 +1,43 @@
 //! GPU cable drawing feature.
 //!
-//! The feature draws the frame's cable spans (`cables_api::CABLE_SPANS`, the
-//! connectors the host paired by ID) as ribbons and tubes, looking up each
-//! cable's appearance in the packed definition rows. Vertex generation is
-//! GPU work; pairing is the cable producer's.
+//! The feature moves the frame's cable spans (`cables_api::CABLE_SPANS`, the
+//! connectors the host paired by ID) on the GPU and draws them as ribbons and
+//! tubes, looking up each cable's motion and appearance in the packed
+//! definition rows. Pairing is the cable producer's.
 
+use helio_feature_api::BuildEnv;
 use helio_feature_api::{Feature, FeatureRegistrar, pass_node};
-use helio_frame_api::{FrameNode, Phase, Slot};
+use helio_frame_api::lighting::{InputsOrder, inputs_order};
+use helio_frame_api::{FrameNode, Slot};
 
+#[cfg(test)]
+mod gpu_tests;
 mod render;
 mod settings;
-pub use render::CableRenderPass;
+mod simulate;
+mod strands;
+pub use render::{CableRenderPass, CableTarget};
 pub use settings::{CABLES, CableSettings};
+pub use simulate::CableSimulatePass;
+
+/// Where the cables draw in [`Slot::Lighting`]: over the finished lighting
+/// (what keeps the lit colour of the surfaces ran), before the sky's
+/// composite puts the air in front of what the depth holds.
+const DRAW_ORDER: i32 = -100;
+
+fn settings_of(env: &BuildEnv<'_>) -> CableSettings {
+    env.setting::<CableSettings>().copied().unwrap_or_default()
+}
+
+/// What the cables draw into in the graph being built.
+fn target_of(env: &BuildEnv<'_>) -> CableTarget {
+    CableTarget {
+        color: env.scene_format(),
+        // A frame that lights while it draws has no G-buffer.
+        motion: inputs_order(env) == InputsOrder::BeforeLighting,
+        clipped: helio_frame_api::view::clipped(env),
+    }
+}
 
 /// Cable rendering and simulation feature.
 pub struct CablesFeature;
@@ -23,30 +49,45 @@ impl Feature for CablesFeature {
 
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(cables_api::CABLE_DEFINITIONS);
+        registrar.consumes(helio_mesh_api::MESH_VERTICES);
+        registrar.consumes(helio_mesh_api::MESH_INDICES);
         registrar.node(helio_frame_api::host_input("cable_definitions"));
         registrar.node(
             pass_node(
-                "cables",
-                "Overlay: Cables",
-                "Passes: Overlays",
-                "GPU-driven cable strands.",
+                "cables_simulate",
+                "Cables: Simulate",
+                "Passes: Scene Prep",
+                "Moves the cables: their sag, wind and swing after their connectors.",
                 |build| {
-                    let settings = build
-                        .env
-                        .setting::<CableSettings>()
-                        .copied()
-                        .unwrap_or_default();
+                    let settings = settings_of(build.env);
+                    build
+                        .graph
+                        .add_pass(Box::new(CableSimulatePass::new(build.env.device, settings)));
+                    Ok(())
+                },
+            )
+            .once_per_frame()
+            .in_slot(Slot::Prepare, 0),
+        );
+        registrar.node(
+            pass_node(
+                "cables",
+                "Cables",
+                "Passes: Geometry",
+                "GPU-driven cable strands: opaque geometry with its own light.",
+                |build| {
+                    let settings = settings_of(build.env);
                     build.graph.add_pass(Box::new(CableRenderPass::new(
                         build.env.device,
                         helio_mats::MaterialBindingConfig::for_device(build.env.device),
-                        build.env.scene_format(),
+                        target_of(build.env),
                         settings,
                     )));
                     Ok(())
                 },
             )
             .with_marker_after()
-            .drawer(Phase::Overlay, 20),
+            .in_slot(Slot::Lighting, DRAW_ORDER),
         );
         // The cables' texture feedback (`helio_mats::feedback`): the strands
         // again at a fraction of the resolution, into no target, noting the
@@ -68,15 +109,11 @@ impl Feature for CablesFeature {
                     if !layout.enabled {
                         return Ok(());
                     }
-                    let settings = build
-                        .env
-                        .setting::<CableSettings>()
-                        .copied()
-                        .unwrap_or_default();
+                    let settings = settings_of(build.env);
                     build.graph.add_pass(Box::new(CableRenderPass::feedback(
                         build.env.device,
                         helio_mats::MaterialBindingConfig::for_device(build.env.device),
-                        build.env.scene_format(),
+                        target_of(build.env),
                         settings,
                         layout,
                     )));

@@ -42,10 +42,35 @@ pub const CABLE_DEFINITIONS: helio_core::BufferContract<CableDefinitionRow> =
 /// The most bundle lanes one tube cable draws.
 pub const MAX_BUNDLE_LANES: u32 = 64;
 
+/// Which cable a span is from frame to frame: its two connectors, whatever
+/// their positions. The simulation keeps a cable's motion under it.
+pub type CableKey = [u64; 2];
+
+/// A mesh drawn along a cable in place of the round tube: as many copies of
+/// it, end to end, as fit the cable, bent along it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CableMesh {
+    /// Its triangles in the meshes' pools (`helio_mesh_api::OwnedMesh`).
+    pub first_index: u32,
+    pub index_count: u32,
+    pub base_vertex: i32,
+    /// The mesh's axis that runs along the cable: 0, 1 or 2 for x, y or z.
+    pub axis: u32,
+    /// Where along that axis the mesh begins, and how long it is there.
+    pub start: f32,
+    pub length: f32,
+    /// The size it is drawn at, across the cable. Along it a copy is as long
+    /// as its share of the cable.
+    pub scale: f32,
+    /// Copies along the cable, at least one.
+    pub copies: u32,
+}
+
 /// One cable: the two connectors sharing `id`, in the frame's space (the
 /// world position minus the frame's origin).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CableSpan {
+    pub key: CableKey,
     pub id: u32,
     pub from: [f32; 3],
     pub to: [f32; 3],
@@ -54,6 +79,10 @@ pub struct CableSpan {
     pub tube: bool,
     /// Parallel strands, `1..=MAX_BUNDLE_LANES`.
     pub lanes: u32,
+    /// What a tube is drawn as, when not as a round section.
+    pub mesh: Option<CableMesh>,
+    /// The definition's wind moves the cable, so it never comes to rest.
+    pub windy: bool,
 }
 
 /// The frame's cables ([`CABLE_SPANS`]): every pair of connectors that share

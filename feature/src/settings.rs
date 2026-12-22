@@ -36,8 +36,8 @@ pub static CABLES: Group = Group {
                 choice("262144", "256k"),
             ],
             "65536",
-            "Most ribbon strands, and most tube strands, drawn at once; a bundle counts one a \
-             lane. Past it the rest are not drawn",
+            "Most ribbon strands, most tube strands and most copies of meshes along cables, \
+             drawn at once; a bundle counts one a lane. Past it the rest are not drawn",
         ),
     ],
 };
@@ -49,7 +49,8 @@ pub struct CableSettings {
     pub segments: u32,
     /// Sides around each tube.
     pub tube_sides: u32,
-    /// Most strands in each of the ribbon and tube lists.
+    /// Most strands in each of the ribbon and tube lists, and most copies
+    /// of meshes along cables.
     pub max_strands: usize,
 }
 
