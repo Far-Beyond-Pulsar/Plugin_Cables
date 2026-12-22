@@ -1,7 +1,7 @@
 //! Authored cable definitions and connectors for `pulsar.cables`.
 //!
 //! A cable definition describes appearance and simulation for one nonzero ID.
-//! Connectors sharing that ID are paired each frame on the CPU (`sync`, as
+//! Connectors sharing that ID are paired on the CPU (`sync`, as
 //! portals pair by Link ID) and published as the frame's cable spans; the
 //! feature draws them with the definition's GPU row.
 

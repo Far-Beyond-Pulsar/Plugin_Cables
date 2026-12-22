@@ -14,20 +14,22 @@ pairing, the definition GPU rows and the render feature.
   belongs to the scene's texture store.
 - **Connectors** (`CableConnectorComponent`) have no GPU rows. A connector is
   an ID and the position of its object.
-- **Pairing** is CPU work, each frame, the way portals pair by Link ID.
-  `CableSync` is a space producer (one per renderer): it reads the world's
+- **Pairing** is CPU work, when something changed, the way portals pair by Link ID.
+  `CableSync` is a space producer (one per renderer): following SceneDB's
+  change journals, not walking the world each frame, it reads the
   enabled connectors and definitions, pairs every two connectors that share
   the ID of an enabled definition, and publishes the frame's `CableSpans`
   (`cables_api::CABLE_SPANS`). It replaces the payload only when it changed.
   A connector ID with no definition, a duplicated definition and a crowded ID
   are logged once as warnings and drawn as nothing or as the first.
 - **Motion** is `CableSimulatePass`, once a frame at `Slot::Prepare`, whatever
-  views draw the frame. It is the one owner of where a cable is: it uploads the
-  spans and strand lists when the payload changes, moves every cable on the
-  GPU and publishes `CableStrands` (buffers and counts) for the drawing passes.
-  It also finds each cable's definition row, once (`cables_resolve.wgsl`), when
-  the cables' IDs or the packed rows change. The simulation and every drawing
-  pass read that word; nothing searches the rows per step or per vertex.
+  views draw the frame. It is the one owner of where a cable is: when the
+  payload changes it writes the rows of the spans and strand lists that differ,
+  moves every cable on the GPU and publishes `CableStrands` (buffers and counts)
+  for the drawing passes. It also finds each cable's definition row, once
+  (`cables_resolve.wgsl`), when the cables' IDs or the packed rows change. The
+  simulation and every drawing pass read that word; nothing searches the rows
+  per step or per vertex.
 - **Drawing** is `CableRenderPass`, in `Slot::Lighting` before the sky's
   composite: one instanced draw of the ribbons and one of the tubes (one
   instance per bundle lane), generated in the vertex stage along the curve
@@ -53,7 +55,8 @@ span without one is a round tube, which is all a game without the meshes plugin 
 - A cable holds the whole number of copies closest to the mesh's proportions
   over the length of its sag, at most 4,096, each stretched to its share.
 - One draw per mesh, whatever cables it is on, with one 32-byte row per copy. The
-  rows are rebuilt with the strand lists: when the payload changes, not per frame.
+  rows are rebuilt with the strand lists (when the payload changes, not per frame)
+  and only those that differ are written.
 - The cable's color, texture and cut-out apply, on the mesh's texture coordinates.
   The mesh's materials do not: cables light themselves and have no G-buffer.
 - Triangles are the mesh's own at any distance: there is no level of detail for it,
@@ -119,11 +122,16 @@ workgroups. It has no collision with the scene and no attached bodies.
 
 A cable pair is inherently `n(n-1)/2` for an ID with `n` connectors. The
 producer bounds that (64 connectors per ID, 4,096 spans per frame) and the
-draw bounds instances (65,536 per list, copies of meshes included), warning when it drops any. CPU work
-scales with connectors per frame; uploads scale with changes to the span
-payload (an endpoint that moves changes it); GPU work scales with drawn
-strands, segments and pixels; the simulation with cables that are not at rest.
-The lists grow by doubling, never per
+draw bounds instances (65,536 per list, copies of meshes included), warning when
+it drops any. A still scene costs the CPU empty change journals (and one load per
+cable that asks for a mesh) and the GPU no upload of cable rows. A moved end
+costs its own spans: the producer patches them (copying the span list once) and
+the simulate pass compares the lists with what it last wrote and writes the
+records that differ. Pairing again (O(cables + connectors + pairs)) happens when
+a cable or connector is written, attached, hidden or reparented, a mesh is
+answered, the frame's origin moves, or a journal overflows. GPU work scales with
+drawn strands, segments and pixels; the simulation with cables that are not at
+rest. The lists grow by doubling, never per
 frame.
 
 ## Implementation shape

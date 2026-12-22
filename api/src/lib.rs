@@ -7,7 +7,7 @@
 //! - the authored cable definitions, as GPU rows ([`CABLE_DEFINITIONS`]): the
 //!   appearance and simulation parameters, and the scene texture slot;
 //! - the frame's spans ([`CABLE_SPANS`]): which two connector positions each
-//!   cable joins. Connectors sharing an ID are paired on the CPU each frame,
+//!   cable joins. Connectors sharing an ID are paired on the CPU,
 //!   as portals pair by Link ID, and published as one payload.
 
 use bytemuck::{Pod, Zeroable};

@@ -2,6 +2,8 @@
 //! host paired, once a frame before anything is drawn, and publishes where
 //! they are ([`CableStrands`]) to whatever draws them.
 
+use std::ops::Range;
+
 use cables_api::{CABLE_DEFINITIONS, CABLE_SPANS};
 use helio_core::{BufferKey, PassContext, PrepareContext, RenderPass, Result as HelioResult};
 
@@ -114,6 +116,33 @@ struct Rows {
     stride: u64,
     capacity: u64,
     buffer: wgpu::Buffer,
+    /// What [`Self::upload`] last left in the buffer. It goes where the buffer
+    /// does (a rebuilt graph swaps both).
+    written: Vec<u8>,
+}
+
+/// Brings `written` up to `rows`, rows of `stride` bytes, and returns the byte
+/// ranges that differ: one for each run of rows that do. Rows past the end of
+/// `rows` stay as they were.
+fn differing(written: &mut Vec<u8>, rows: &[u8], stride: usize) -> Vec<Range<usize>> {
+    let mut writes: Vec<Range<usize>> = Vec::new();
+    for (i, row) in rows.chunks(stride).enumerate() {
+        let at = i * stride..i * stride + row.len();
+        if written.get(at.clone()) == Some(row) {
+            continue;
+        }
+        match writes.last_mut() {
+            Some(run) if run.end == at.start => run.end = at.end,
+            _ => writes.push(at),
+        }
+    }
+    if written.len() < rows.len() {
+        written.resize(rows.len(), 0);
+    }
+    for run in &writes {
+        written[run.clone()].copy_from_slice(&rows[run.clone()]);
+    }
+    writes
 }
 
 impl Rows {
@@ -123,6 +152,7 @@ impl Rows {
             stride,
             capacity: MIN_ROWS,
             buffer: Self::allocate(device, label, MIN_ROWS * stride),
+            written: Vec::new(),
         }
     }
 
@@ -147,13 +177,16 @@ impl Rows {
         }
         self.capacity = count.next_power_of_two();
         let grown = Self::allocate(device, self.label, self.capacity * self.stride);
+        // The new buffer holds none of it.
+        self.written.clear();
         Some(std::mem::replace(&mut self.buffer, grown))
     }
 
     fn upload<T: bytemuck::Pod>(&mut self, ctx: &PrepareContext, rows: &[T]) {
         self.reserve(ctx.device, rows.len() as u64);
-        if !rows.is_empty() {
-            ctx.write_buffer(&self.buffer, 0, bytemuck::cast_slice(rows));
+        let bytes: &[u8] = bytemuck::cast_slice(rows);
+        for run in differing(&mut self.written, bytes, self.stride as usize) {
+            ctx.write_buffer(&self.buffer, run.start as u64, &bytes[run]);
         }
     }
 }
@@ -557,6 +590,9 @@ impl RenderPass for CableSimulatePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cables_api::{CableSpan, CableSpans};
+    use glam::DVec3;
+    use std::sync::Arc;
 
     #[test]
     fn the_resolve_validates_and_no_other_program_searches() {
@@ -577,6 +613,49 @@ mod tests {
         ] {
             assert!(!other.contains("find_definition"));
         }
+    }
+
+    /// One end of one cable among many moves: what reaches the GPU is that
+    /// cable's span row.
+    #[test]
+    fn one_moving_cable_uploads_only_its_span_row() {
+        let span = |key: u64, height: f32| CableSpan {
+            key: [key, key + 1],
+            id: 1,
+            from: [key as f32, 0.0, 0.0],
+            to: [key as f32, height, 0.0],
+            tube: key % 4 == 0,
+            lanes: 1,
+            mesh: None,
+            windy: false,
+        };
+        let mut spans: Vec<CableSpan> = (0..1000).map(|i| span(i * 2, 1.0)).collect();
+        let mut strands = Strands::default();
+        let mut mirrors = [Vec::new(), Vec::new(), Vec::new()];
+        let mut upload = |spans: &[CableSpan]| {
+            let payload = Some(Arc::new(CableSpans(spans.to_vec())));
+            assert!(strands.update(payload, DVec3::ZERO, 65_536));
+            let list = [strands.ribbons.as_slice(), &strands.tubes, &strands.meshed].concat();
+            [
+                (
+                    bytemuck::cast_slice::<_, u8>(&strands.spans),
+                    size_of_val(&strands.spans[0]),
+                ),
+                (bytemuck::cast_slice(&list), size_of_val(&list[0])),
+                (bytemuck::cast_slice(&strands.copies), size_of::<MeshCopy>()),
+            ]
+            .into_iter()
+            .zip(&mut mirrors)
+            .map(|((bytes, stride), mirror)| {
+                let writes = differing(mirror, bytes, stride);
+                assert_eq!(mirror, bytes, "as a whole upload would leave it");
+                writes.iter().map(Range::len).sum::<usize>()
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(upload(&spans), [1000 * 48, 1000 * 8, 0]);
+        spans[500] = span(1000, 2.0);
+        assert_eq!(upload(&spans), [48, 0, 0]);
     }
 
     #[test]
