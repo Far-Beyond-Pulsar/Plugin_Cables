@@ -26,6 +26,7 @@ use glam::{DVec3, Vec3};
 use helio_mesh_api::{OwnedGeometryWant, OwnedGeometryWants};
 use pulsar_scene_model::attachments::{ComponentAttachments, ComponentOwner, enabled_components};
 use pulsar_scene_model::hierarchy_transform::{MAX_DEPTH, world_matrix_of};
+use pulsar_scene_model::shown::is_shown;
 use pulsar_scene_model::{Parent, Transform, Visibility};
 use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 
@@ -103,7 +104,7 @@ fn end_of(world: &World, owner: Entity, origin: DVec3) -> Option<[f32; 3]> {
     at.is_finite().then(|| at.as_vec3().to_array())
 }
 
-/// An enabled, visible connector: where it is and which spans end at it.
+/// An enabled, shown connector: where it is and which spans end at it.
 struct Connector {
     owner: Entity,
     at: Option<[f32; 3]>,
@@ -122,6 +123,8 @@ struct Paired {
     chains: HashMap<Entity, Vec<usize>>,
     /// The objects holding a cable or connector, enabled or not.
     owners: HashSet<Entity>,
+    /// Those and every ancestor of them: what says whether each is shown.
+    shown_by: HashSet<Entity>,
     /// The component instances of those.
     instances: HashSet<Entity>,
     /// The meshes the cables ask for, and the revision of the answer used. An
@@ -144,15 +147,17 @@ impl Paired {
             paired.instances.insert(instance);
             paired.owners.insert(link.entity());
         }
+        for &owner in &paired.owners {
+            let mut at = Some(owner);
+            while let Some(entity) = at.filter(|entity| paired.shown_by.insert(*entity)) {
+                at = world.get::<Parent>(entity).map(|parent| parent.0);
+            }
+        }
         paired
     }
 
     fn pair(&mut self, world: &World, origin: DVec3) {
-        let visible = |owner| {
-            world
-                .get::<Visibility>(owner)
-                .is_none_or(|visibility| visibility.visible)
-        };
+        let visible = |owner| is_shown(world, owner);
 
         let mut cables: Vec<_> = enabled_components::<CableComponent>(world)
             .filter(|(_, owner, cable)| cable.enabled && cable.id != 0 && visible(*owner))
@@ -406,8 +411,8 @@ impl CableSync {
                             || world.get::<CableComponent>(entity).is_some()
                             || world.get::<CableConnectorComponent>(entity).is_some()
                     }
-                    Followed::Attachments | Followed::Visibility => paired.owners.contains(&entity),
-                    Followed::Parent => paired.chains.contains_key(&entity),
+                    Followed::Attachments => paired.owners.contains(&entity),
+                    Followed::Visibility | Followed::Parent => paired.shown_by.contains(&entity),
                     Followed::Mesh => paired.instances.contains(&entity),
                     Followed::Transform => {
                         if let Some(connectors) = paired.chains.get(&entity) {
@@ -639,6 +644,20 @@ mod tests {
         );
         check(&mut sync, &world, DVec3::ZERO, 2);
         world.insert(objects[0], Visibility::default());
+        check(&mut sync, &world, DVec3::ZERO, 3);
+        // Hidden with its parent, and shown again with it.
+        let group = object(&mut world, None, [0.0; 3]);
+        world.insert(objects[0], Parent(group));
+        check(&mut sync, &world, DVec3::ZERO, 3);
+        world.insert(
+            group,
+            Visibility {
+                visible: false,
+                ..Default::default()
+            },
+        );
+        check(&mut sync, &world, DVec3::ZERO, 2);
+        world.remove::<Parent>(objects[0]);
         check(&mut sync, &world, DVec3::ZERO, 3);
         let third = object(&mut world, None, [1.0; 3]);
         let added = connector(&mut world, third, 1);
