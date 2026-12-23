@@ -47,7 +47,7 @@ status = "unverified"
 
 [[schema]]
 type = "CableDefinitionSourceRow"
-path = "cables_component::CableDefinitionSourceRow"
+path = "cables_component::rows::CableDefinitionSourceRow"
 buffers = ["cable_definition_sources"]
 clears_on_remove = true
 releases_var_len = false
@@ -97,7 +97,7 @@ status = "unverified"
 
 [[site]]
 pattern = "asset-binding"
-file = "plugins/vendor/cables/component/src/lib.rs"
+file = "plugins/vendor/cables/component/src/rows.rs"
 count = 1
 owner = "cables_component (register_texture_binding)"
 disposition = "keep: binds a loaded tile texture into the cables naming it, through the shared texture asset kind"
