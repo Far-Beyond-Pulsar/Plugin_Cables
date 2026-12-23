@@ -227,6 +227,7 @@ impl Stage {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -10.0));
@@ -356,6 +357,7 @@ impl Stage {
             format: COLOR,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         }));
         let sampler = device.create_sampler(&Default::default());
         let words = buffer(&device, &[0; 64]);
