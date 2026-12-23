@@ -13,7 +13,7 @@ autoexamples = false
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 default = []
 # The properties panel's reset button. A game links the root without it.
-editor = ["cables_component/editor", "dep:gpui-ce", "dep:ui", "dep:pulsar_reflection", "pulsar_reflection/prims-gpui"]
+editor = ["cables_component/editor", "dep:gpui-ce", "dep:ui", "dep:pulsar_reflection", "pulsar_reflection/prims-gpui", "dep:rust-i18n"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
@@ -29,6 +29,8 @@ helio = { workspace = true }
 gpui-ce = { workspace = true, optional = true }
 ui = { workspace = true, optional = true }
 pulsar_reflection = { workspace = true, optional = true }
+# The reset button's translated text.
+rust-i18n = { workspace = true, optional = true }
 
 [lints]
 workspace = true
