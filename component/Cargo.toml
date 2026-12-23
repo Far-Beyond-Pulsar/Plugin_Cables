@@ -9,11 +9,11 @@ gpui-ce = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }
 # What a cable's mesh is asked for through; the meshes plugin answers where a
 # game has it.
-helio-mesh-api = { workspace = true }
+helio-mesh-api = { workspace = true, optional = true }
 engine_class_derive = { workspace = true }
 engine_fs = { workspace = true }
 engine_state = { workspace = true }
-cables_api = { workspace = true }
+cables_api = { workspace = true, optional = true }
 pulsar_reflection = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 pulsar_world_registry = { workspace = true }
@@ -21,25 +21,41 @@ tracing = { workspace = true }
 serde_json = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_scenedb_derive = { workspace = true }
-bytemuck = { workspace = true, features = ["derive"] }
-wgpu = { workspace = true }
-helio-scene-join = { workspace = true }
-helio-core = { workspace = true }
-helio-feature-api = { workspace = true }
-cables_feature = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"], optional = true }
+wgpu = { workspace = true, optional = true }
+helio-scene-join = { workspace = true, optional = true }
+helio-core = { workspace = true, optional = true }
+helio-feature-api = { workspace = true, optional = true }
+cables_feature = { workspace = true, optional = true }
 helio_component = { workspace = true }
 pulsar_scene_model = { workspace = true }
-glam = { workspace = true }
+glam = { workspace = true, optional = true }
 # The game's slim feature set (as portals_component): linking the plugin must
 # not pull the editor's features into a game build. A path dependency because
 # the workspace table cannot opt out of default features.
-engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false }
 
 [features]
 default = ["gpu"]
-gpu = []
+# The rendering half: the rows, the passes and their settings. A dedicated
+# server builds the components without it.
+gpu = [
+    "dep:helio-mesh-api",
+    "dep:bytemuck",
+    "dep:wgpu",
+    "dep:helio-scene-join",
+    "dep:helio-core",
+    "dep:cables_api",
+    "dep:cables_feature",
+    "dep:glam",
+    "dep:helio-feature-api",
+    "helio_component/gpu",
+    "pulsar_scenedb/gpu",
+    "pulsar_scene_model/gpu",
+    "engine_backend/render",
+]
 # The asset picker of the cable's mesh.
-editor = ["dep:gpui-ce", "dep:ui_common", "pulsar_reflection/prims-gpui"]
+editor = ["gpu", "dep:gpui-ce", "dep:ui_common", "pulsar_reflection/prims-gpui"]
 
 [lints]
 workspace = true
