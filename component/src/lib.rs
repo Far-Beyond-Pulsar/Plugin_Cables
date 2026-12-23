@@ -17,7 +17,7 @@ pub mod sync;
 #[cfg(feature = "gpu")]
 pub use mesh::CableMeshHost;
 #[cfg(feature = "gpu")]
-pub use sync::{CableProblem, CableSync, Pairing, pair_cables};
+pub use sync::{pair_cables, CableProblem, CableSync, Pairing};
 
 use engine_class_derive::{engine_class, world_component};
 use pulsar_reflection::{Reflectable, TextureSrc};
@@ -229,13 +229,11 @@ impl Default for CableComponent {
 }
 
 impl CableComponent {
-
     /// Whether wind keeps this cable moving: one without comes to rest and
     /// costs no simulation.
     pub fn is_windy(&self) -> bool {
         self.wind_strength > 0.0 && self.wind_speed > 0.0 && self.wind_direction != [0.0; 3]
     }
-
 }
 
 #[world_component]
@@ -275,4 +273,3 @@ impl Default for CableConnectorComponent {
 
 #[world_component]
 impl CableConnectorComponent {}
-
