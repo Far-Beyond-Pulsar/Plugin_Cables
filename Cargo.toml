@@ -8,24 +8,33 @@ description = "Cables (`pulsar.cables`): GPU-driven cables and connector compone
 autoexamples = false
 
 [features]
+default = ["gpu"]
+# What draws the plugin's components. A dedicated server builds the plugin
+# without it: the components are there, with nothing to show them.
+gpu = [
+    "dep:helio",
+    "dep:cables_feature",
+    "cables_component/gpu",
+    "helio_component/gpu",
+    "engine_backend/render",
+]
 # The plugin as a library of its own, loaded by the editor from plugins/editor:
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
-default = []
 # The properties panel's reset button. A game links the root without it.
-editor = ["cables_component/editor", "dep:gpui-ce", "dep:ui", "dep:pulsar_reflection", "pulsar_reflection/prims-gpui"]
+editor = ["gpu", "cables_component/editor", "dep:gpui-ce", "dep:ui", "dep:pulsar_reflection", "pulsar_reflection/prims-gpui"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
 plugin_editor_api = { workspace = true, optional = true }
 pulsar_plugins = { workspace = true }
-cables_component = { workspace = true }
-cables_feature = { workspace = true }
-engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+cables_component = { path = "component", default-features = false }
+cables_feature = { workspace = true, optional = true }
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
 pulsar_settings = { workspace = true }
 # The renderer config the cable settings go into.
-helio = { workspace = true }
+helio = { workspace = true, optional = true }
 gpui-ce = { workspace = true, optional = true }
 ui = { workspace = true, optional = true }
 pulsar_reflection = { workspace = true, optional = true }
