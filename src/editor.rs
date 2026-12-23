@@ -19,8 +19,8 @@ struct ResetEditor {
 impl Render for ResetEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let control = Button::new(self.id.clone())
-            .label("Reset")
-            .tooltip("Pull the cable straight and let it fall back into its sag")
+            .label(rust_i18n::t!("Cables.Reset.Button").to_string())
+            .tooltip(rust_i18n::t!("Cables.Reset.Tooltip").to_string())
             .outline()
             .xsmall()
             .on_click(cx.listener(|this, _, window, cx| {

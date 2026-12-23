@@ -679,7 +679,8 @@ mod tests {
     #[test]
     fn the_simulation_reads_the_definition_where_the_row_holds_it() {
         use cables_api::CableDefinitionRow as Row;
-        let source = include_str!("simulate.wgsl");
+        // One read spans two lines: match it on any checkout's line endings.
+        let source = include_str!("simulate.wgsl").replace("\r\n", "\n");
         for (offset, read) in [
             (
                 std::mem::offset_of!(Row, droop),
