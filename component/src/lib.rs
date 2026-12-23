@@ -17,7 +17,7 @@ pub mod sync;
 #[cfg(feature = "gpu")]
 pub use mesh::CableMeshHost;
 #[cfg(feature = "gpu")]
-pub use sync::{pair_cables, CableProblem, CableSync, Pairing};
+pub use sync::{CableProblem, CableSync, Pairing, pair_cables};
 
 use engine_class_derive::{engine_class, world_component};
 use pulsar_reflection::{Reflectable, TextureSrc};
