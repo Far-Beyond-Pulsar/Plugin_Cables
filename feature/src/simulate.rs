@@ -261,10 +261,8 @@ impl CableSimulatePass {
                 entry(3, storage(false)),
             ],
         });
-        let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Cable definition resolve"),
-            source: wgpu::ShaderSource::Wgsl(resolve_wgsl().into()),
-        });
+        let resolve_shader =
+            helio_core::shader::module(device, "Cable definition resolve", &resolve_wgsl());
         let resolve_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Cable resolve layout"),
@@ -282,10 +280,7 @@ impl CableSimulatePass {
                 cache: None,
             },
         );
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Cable simulation"),
-            source: wgpu::ShaderSource::Wgsl(simulate_wgsl().into()),
-        });
+        let shader = helio_core::shader::module(device, "Cable simulation", &simulate_wgsl());
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Cable simulation layout"),
             bind_group_layouts: &[Some(&layout)],

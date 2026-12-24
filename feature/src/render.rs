@@ -258,14 +258,15 @@ impl CableRenderPass {
                 entries: &texture_entries,
             });
         let source = cable_shader_source(texture_binding, settings, role);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(if feedback {
+        let shader = helio_core::shader::module(
+            device,
+            if feedback {
                 "GPU cable feedback"
             } else {
                 "GPU cable vertex generation"
-            }),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+            },
+            &source,
+        );
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Cable render pipeline layout"),
             bind_group_layouts: &[Some(&bind_group_layout), Some(&texture_bind_group_layout)],
