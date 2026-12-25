@@ -1,0 +1,10 @@
+# Cables plugin translations - pt-BR
+
+Cables.Reset.Button: "Redefinir"
+Cables.Reset.Tooltip: "Esticar o cabo e deixá-lo voltar à sua curvatura"
+
+# Property categories (keyed by the English text)
+"Appearance": "Aparência"
+"Cable": "Cabo"
+"Rendering": "Renderização"
+"Simulation": "Simulação"

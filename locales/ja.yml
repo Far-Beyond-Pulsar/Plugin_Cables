@@ -1,0 +1,10 @@
+# Cables plugin translations - ja
+
+Cables.Reset.Button: "リセット"
+Cables.Reset.Tooltip: "ケーブルを真っ直ぐに張ってから、たるんだ状態に戻します"
+
+# Property categories (keyed by the English text)
+"Appearance": "外観"
+"Cable": "ケーブル"
+"Rendering": "レンダリング"
+"Simulation": "シミュレーション"
