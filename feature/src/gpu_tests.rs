@@ -12,9 +12,7 @@ use cables_api::{
 };
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use helio_core::frame_values::DEPTH_DRAW_SIGNATURE;
-use helio_core::graph::ports::{
-    Access, Io, Opt, Port, PortDecl, Ports, Texture, Value,
-};
+use helio_core::graph::ports::{Access, Io, Opt, Port, PortDecl, Ports, Texture, Value};
 use helio_core::{
     BufferHandle, GpuCameraUniforms, PassContext, PortReads, RenderGraph, RenderPass,
     SceneBufferProjection, SceneInput, ScenePayloads,
@@ -178,7 +176,9 @@ impl RenderPass for Note {
             state: cables.as_deref().map(|cables| cables.state.clone()),
             signature: *ctx.value(self.io.signature),
             moving: cables.as_deref().is_some_and(|cables| cables.moving),
-            span_definitions: cables.as_deref().map(|cables| cables.span_definitions.clone()),
+            span_definitions: cables
+                .as_deref()
+                .map(|cables| cables.span_definitions.clone()),
         };
         for (port, into) in [(self.io.color, &self.color), (self.io.motion, &self.motion)] {
             if !ctx.written(port) {

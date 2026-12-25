@@ -153,9 +153,8 @@ impl RenderPorts {
                 Access::ColorAttachment,
             )
         });
-        let motion = (shading && motion).then(|| {
-            io.modify("velocity", gbuffer::VELOCITY, Access::ColorAttachment)
-        });
+        let motion = (shading && motion)
+            .then(|| io.modify("velocity", gbuffer::VELOCITY, Access::ColorAttachment));
         let depth = if shading {
             io.draw("depth", gbuffer::DEPTH)
         } else {
@@ -693,10 +692,7 @@ impl RenderPass for CableRenderPass {
         let textures = table.bindings(&views);
         let depth = ctx.view(self.io.depth);
         if feedback
-            && helio_mats::feedback::skips(
-                ctx.texture(self.io.depth).as_ref(),
-                Some(&table),
-            )
+            && helio_mats::feedback::skips(ctx.texture(self.io.depth).as_ref(), Some(&table))
         {
             // Not a render the feedback pass runs in (its cadence, off, or a multiview frame).
             return Ok(());
