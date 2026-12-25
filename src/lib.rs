@@ -24,6 +24,9 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         format: pulsar_plugins::IconFormat::Png,
         bytes: include_bytes!("../icon.png"),
     });
+    // The property categories of the component, translated where shown.
+    #[cfg(feature = "editor")]
+    pulsar_plugins::translations!(p);
     // What a new component's texture choice starts as: the project's.
     p.add(pulsar_settings::project::ProjectSettingsRegistration {
         origin: p.origin(),

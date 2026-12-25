@@ -1,0 +1,10 @@
+# Cables plugin translations - de
+
+Cables.Reset.Button: "Zurücksetzen"
+Cables.Reset.Tooltip: "Das Kabel straffziehen und wieder in seinen Durchhang fallen lassen"
+
+# Property categories (keyed by the English text)
+"Appearance": "Aussehen"
+"Cable": "Kabel"
+"Rendering": "Rendering"
+"Simulation": "Simulation"

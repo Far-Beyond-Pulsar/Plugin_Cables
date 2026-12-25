@@ -1,0 +1,10 @@
+# Cables plugin translations - zh-CN
+
+Cables.Reset.Button: "重置"
+Cables.Reset.Tooltip: "将线缆拉直,再让它回落到下垂状态"
+
+# Property categories (keyed by the English text)
+"Appearance": "外观"
+"Cable": "线缆"
+"Rendering": "渲染"
+"Simulation": "模拟"

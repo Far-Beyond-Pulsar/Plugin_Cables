@@ -1,0 +1,10 @@
+# Cables plugin translations - fr
+
+Cables.Reset.Button: "Réinitialiser"
+Cables.Reset.Tooltip: "Tendre le câble puis le laisser retomber dans sa flèche"
+
+# Property categories (keyed by the English text)
+"Appearance": "Apparence"
+"Cable": "Câble"
+"Rendering": "Rendu"
+"Simulation": "Simulation"

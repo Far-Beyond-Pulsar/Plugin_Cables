@@ -1,0 +1,10 @@
+# Cables plugin translations - es
+
+Cables.Reset.Button: "Restablecer"
+Cables.Reset.Tooltip: "Tensar el cable y dejar que vuelva a caer en su comba"
+
+# Property categories (keyed by the English text)
+"Appearance": "Apariencia"
+"Cable": "Cable"
+"Rendering": "Renderizado"
+"Simulation": "Simulación"
