@@ -8,9 +8,7 @@ use std::sync::Arc;
 
 use cables_api::{CABLE_DEFINITION_SOURCES, CABLE_DEFINITIONS, CABLE_SPANS, CableSpans};
 use helio_core::frame_values::{DEPTH_DRAW_SIGNATURE, fold_depth_draws};
-use helio_core::graph::ports::{
-    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Value,
-};
+use helio_core::graph::ports::{Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Value};
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
