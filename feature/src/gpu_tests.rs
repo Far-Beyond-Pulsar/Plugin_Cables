@@ -7,18 +7,23 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytemuck::Zeroable;
 use cables_api::{
-    CABLE_DEFINITIONS, CABLE_SPANS, CableDefinitionRow, CableMesh, CableSpan, CableSpans,
+    CABLE_DEFINITION_SOURCES, CABLE_DEFINITIONS, CABLE_SPANS, CableDefinitionRow, CableMesh,
+    CableSpan, CableSpans,
 };
 use glam::{DVec3, Mat4, Vec3, Vec4};
+use helio_core::frame_values::DEPTH_DRAW_SIGNATURE;
+use helio_core::graph::ports::{
+    Access, Io, Opt, Port, PortDecl, Ports, Texture, Value,
+};
 use helio_core::{
-    BufferHandle, BufferKey, GpuCameraUniforms, PassContext, RenderGraph, RenderPass, ResourceKey,
+    BufferHandle, GpuCameraUniforms, PassContext, PortReads, RenderGraph, RenderPass,
     SceneBufferProjection, SceneInput, ScenePayloads,
 };
 use helio_frame_api::{color::SCENE_COLOR, gbuffer};
-use helio_mats::{MaterialBindingConfig, MaterialBindingMode, MaterialTextureBindings};
+use helio_mats::{MaterialBindingConfig, MaterialBindingMode, MaterialTable, MaterialTextureTable};
 use helio_mesh_api::{MESH_INDICES, MESH_VERTICES, PackedVertex};
 
-use crate::simulate::{CableStrands, strands};
+use crate::simulate::{CableStrands, STRANDS};
 use crate::strands::{LINKS, POINTS, STATE_BYTES, STATE_HEADER, STATE_VECS};
 use crate::{CableRenderPass, CableSettings, CableSimulatePass, CableTarget};
 
@@ -53,31 +58,139 @@ struct Noted {
     span_definitions: Option<wgpu::Buffer>,
 }
 
-struct Note(Arc<Mutex<Noted>>);
+/// Stands for the materials plugin: publishes the material texture table.
+struct Feed {
+    decls: Vec<PortDecl>,
+    table_port: Port<Value<MaterialTable>>,
+    table: MaterialTable,
+}
+
+struct FeedPorts {
+    table: Port<Value<MaterialTable>>,
+}
+
+impl Ports for FeedPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            table: io.publish("material_textures", helio_mats::MATERIAL_TABLE),
+        }
+    }
+}
+
+impl Feed {
+    /// A table of one white-less texture over `words` buffers.
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let (decls, ports) = FeedPorts::declared(Vec::new());
+        let words = buffer(device, &[0; 64]);
+        let image = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: Default::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: COLOR,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default());
+        let mut table = MaterialTextureTable::new(device, queue, None, None).snapshot();
+        table.material_textures = words.clone();
+        table.texture_views = Arc::from([image]);
+        table.sampler = device.create_sampler(&Default::default());
+        table.entries = words.clone();
+        table.graph_textures = words.clone();
+        table.demand = words.clone();
+        table.feedback = words;
+        table.feedback_origin = [0; 2];
+        table.version = 1;
+        Self {
+            decls,
+            table_port: ports.table,
+            table,
+        }
+    }
+}
+
+impl RenderPass for Feed {
+    fn name(&self) -> &'static str {
+        "Feed"
+    }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
+        ctx.publish_value(self.table_port, self.table.clone());
+        Ok(())
+    }
+}
+
+struct NotePorts {
+    color: Port<Texture>,
+    motion: Port<Texture>,
+    strands: Opt<Value<CableStrands>>,
+    signature: Port<Value<u64>>,
+}
+
+impl Ports for NotePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            color: io.read_as("color", SCENE_COLOR, Access::CopySrc),
+            motion: io.read_as("velocity", gbuffer::VELOCITY, Access::CopySrc),
+            strands: io.maybe("strands", STRANDS),
+            signature: io.read("depth_draw_signature", DEPTH_DRAW_SIGNATURE),
+        }
+    }
+}
+
+struct Note {
+    decls: Vec<PortDecl>,
+    io: NotePorts,
+    noted: Arc<Mutex<Noted>>,
+    color: wgpu::Texture,
+    motion: wgpu::Texture,
+}
+
+impl Note {
+    fn new(noted: Arc<Mutex<Noted>>, color: wgpu::Texture, motion: wgpu::Texture) -> Self {
+        let (decls, io) = NotePorts::declared(Vec::new());
+        Self {
+            decls,
+            io,
+            noted,
+            color,
+            motion,
+        }
+    }
+}
 
 impl RenderPass for Note {
     fn name(&self) -> &'static str {
         "Note"
     }
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
-        let cables: Option<CableStrands<'_>> = ctx.registry.get(strands());
-        *self.0.lock().unwrap() = Noted {
-            state: cables.map(|cables| cables.state.clone()),
-            signature: ctx
-                .registry
-                .get(helio_core::resource_keys::depth_draw_signature())
-                .unwrap_or(0),
-            moving: cables.is_some_and(|cables| cables.moving),
-            span_definitions: cables.map(|cables| cables.span_definitions.clone()),
+        let cables = ctx.try_value(self.io.strands);
+        *self.noted.lock().unwrap() = Noted {
+            state: cables.as_deref().map(|cables| cables.state.clone()),
+            signature: *ctx.value(self.io.signature),
+            moving: cables.as_deref().is_some_and(|cables| cables.moving),
+            span_definitions: cables.as_deref().map(|cables| cables.span_definitions.clone()),
         };
+        for (port, into) in [(self.io.color, &self.color), (self.io.motion, &self.motion)] {
+            if !ctx.written(port) {
+                continue;
+            }
+            let from = ctx.texture(port).expect("a graph texture");
+            ctx.graphics_cmds().copy_texture_to_texture(
+                from.as_image_copy(),
+                into.as_image_copy(),
+                into.size(),
+            );
+        }
         Ok(())
     }
 }
@@ -181,6 +294,8 @@ fn graph(
     device: &Arc<wgpu::Device>,
     queue: &Arc<wgpu::Queue>,
     noted: &Arc<Mutex<Noted>>,
+    color: &wgpu::Texture,
+    motion: &wgpu::Texture,
     clipped: bool,
 ) -> RenderGraph {
     let binding = MaterialBindingConfig {
@@ -189,6 +304,8 @@ fn graph(
     };
     let settings = CableSettings::default();
     let mut graph = RenderGraph::new(device, queue);
+    graph.set_scene_color_format(COLOR);
+    graph.add_pass(Box::new(Feed::new(device, queue)));
     graph.add_pass(Box::new(CableSimulatePass::new(device, settings)));
     graph.add_pass(Box::new(CableRenderPass::new(
         device,
@@ -200,7 +317,11 @@ fn graph(
         },
         settings,
     )));
-    graph.add_pass(Box::new(Note(noted.clone())));
+    graph.add_pass(Box::new(Note::new(
+        noted.clone(),
+        color.clone(),
+        motion.clone(),
+    )));
     graph.lock(SIDE, SIDE);
     graph
 }
@@ -225,7 +346,8 @@ impl Stage {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             })
@@ -241,11 +363,13 @@ impl Stage {
         camera.proj = proj.to_cols_array();
         camera.view_proj = (proj * view).to_cols_array();
         camera.prev_view_proj = camera.view_proj;
+        let color = texture(COLOR);
+        let motion = texture(gbuffer::VELOCITY_FORMAT);
         let mut stage = Self {
-            graph: graph(&device, &queue, &noted, false),
+            graph: graph(&device, &queue, &noted, &color, &motion, false),
             noted,
-            color: texture(COLOR),
-            motion: texture(gbuffer::VELOCITY_FORMAT.to_wgpu()),
+            color,
+            motion,
             depth: texture(wgpu::TextureFormat::Depth32Float),
             device,
             queue,
@@ -291,7 +415,7 @@ impl Stage {
         let handle = || BufferHandle {
             buffer: rows.clone(),
             epoch: 0,
-            row_bytes: rows.size(),
+            row_bytes: 0,
             content_generation: self.definition_content,
         };
         let pools = [MESH_VERTICES.key(), MESH_INDICES.key()]
@@ -301,14 +425,14 @@ impl Stage {
                 let handle = BufferHandle {
                     buffer: pool.clone(),
                     epoch: 0,
-                    row_bytes: pool.size(),
+                    row_bytes: 0,
                     content_generation: 1,
                 };
                 (key, handle)
             });
         let rows_of = [
             (CABLE_DEFINITIONS.key(), handle()),
-            (BufferKey::of("cable_definition_sources"), handle()),
+            (CABLE_DEFINITION_SOURCES.key(), handle()),
         ];
         let mut buffers = SceneBufferProjection::from_handles(rows_of.into_iter().chain(pools));
         let mut payloads = ScenePayloads::default();
@@ -348,42 +472,10 @@ impl Stage {
         }));
         self.queue.submit([encoder.finish()]);
 
-        let image = view(&device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: Default::default(),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: COLOR,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        }));
-        let sampler = device.create_sampler(&Default::default());
-        let words = buffer(&device, &[0; 64]);
-        let views = [&image];
         let camera = buffer(&device, bytemuck::cast_slice(&[self.camera, self.camera]));
-        let mut registry = helio_core::ResourceRegistry::empty();
-        registry.write_texture_view(ResourceKey::new(SCENE_COLOR), &color, "test");
-        registry.write_texture_view(ResourceKey::new(gbuffer::VELOCITY), &motion, "test");
-        registry.write(
-            helio_mats::material_textures(),
-            MaterialTextureBindings {
-                material_textures: &words,
-                texture_views: &views,
-                sampler: &sampler,
-                entries: &words,
-                graph_textures: &words,
-                demand: &words,
-                feedback: &words,
-                feedback_origin: [0; 2],
-                version: 1,
-            },
-            "test",
-        );
         let mut graph = std::mem::replace(&mut self.graph, RenderGraph::new(&device, &self.queue));
         graph
-            .execute_with_registry(
+            .execute(
                 &Input {
                     stage: self,
                     camera,
@@ -391,7 +483,6 @@ impl Stage {
                 },
                 &color,
                 &depth,
-                &mut registry,
             )
             .expect("the frame renders");
         self.graph = graph;
@@ -758,7 +849,14 @@ fn a_clipped_view_cuts_cables_at_its_plane() {
     let mut stage = Stage::new(definition(), &cable);
     stage.frame(0.0);
     let whole = stage.covered();
-    stage.graph = graph(&stage.device, &stage.queue, &stage.noted, true);
+    stage.graph = graph(
+        &stage.device,
+        &stage.queue,
+        &stage.noted,
+        &stage.color,
+        &stage.motion,
+        true,
+    );
     stage.camera.clip_plane = [1.0, 0.0, 0.0, 0.0];
     stage.camera.view_info[1] = helio_core::view::VIEW_CLIPPED;
     // The new graph finds the scene's rows as the first did.

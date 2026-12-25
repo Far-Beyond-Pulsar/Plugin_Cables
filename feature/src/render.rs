@@ -1,10 +1,13 @@
-use cables_api::{CABLE_DEFINITIONS, MAX_BUNDLE_LANES};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use cables_api::{CABLE_DEFINITION_SOURCES, CABLE_DEFINITIONS, MAX_BUNDLE_LANES};
+use helio_core::graph::ports::{Access, Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{
+    DescriptorContext, PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_frame_api::gbuffer;
 use helio_mesh_api::{MESH_INDICES, MESH_VERTICES, PackedVertex};
 
 use crate::CableSettings;
-use crate::simulate::{CableStrands, STRANDS, definition_count, state_wgsl, strands};
+use crate::simulate::{CableStrands, STRANDS, definition_count, state_wgsl};
 use crate::strands::MeshCopy;
 
 /// Renderer debug modes this feature lists (the next free ids after the
@@ -125,6 +128,73 @@ pub struct CableTarget {
     pub clipped: bool,
 }
 
+/// What a cable draw reads and draws into. The drawing pass draws the scene
+/// colour (and the motion vectors where the frame has them) over the frame's
+/// depth; the feedback pass only reads the depth.
+#[derive(Clone, Copy)]
+struct RenderPorts {
+    color: Option<Port<Texture>>,
+    motion: Option<Port<Texture>>,
+    depth: Port<Texture>,
+    strands: Opt<Value<CableStrands>>,
+    table: Opt<Value<helio_mats::MaterialTable>>,
+    definitions: Port<Buffer>,
+    vertices: Port<Buffer>,
+    indices: Port<Buffer>,
+}
+
+impl RenderPorts {
+    fn declare_for(io: &mut Io, role: helio_mats::ProgramRole, motion: bool) -> Self {
+        let shading = role == helio_mats::ProgramRole::Shading;
+        let color = shading.then(|| {
+            io.modify(
+                "color",
+                helio_frame_api::color::SCENE_COLOR,
+                Access::ColorAttachment,
+            )
+        });
+        let motion = (shading && motion).then(|| {
+            io.modify("velocity", gbuffer::VELOCITY, Access::ColorAttachment)
+        });
+        let depth = if shading {
+            io.draw("depth", gbuffer::DEPTH)
+        } else {
+            io.read("depth", gbuffer::DEPTH)
+        };
+        Self {
+            color,
+            motion,
+            depth,
+            strands: io.maybe("strands", STRANDS),
+            table: io.maybe("material_textures", helio_mats::MATERIAL_TABLE),
+            definitions: io.scene(CABLE_DEFINITIONS),
+            vertices: io.scene(MESH_VERTICES),
+            indices: io.scene(MESH_INDICES),
+        }
+    }
+}
+
+/// The pins of the drawing node: the superset over what a graph's settings
+/// (motion vectors or not) make the pass declare.
+pub struct DrawPorts;
+
+impl Ports for DrawPorts {
+    fn declare(io: &mut Io) -> Self {
+        RenderPorts::declare_for(io, helio_mats::ProgramRole::Shading, true);
+        Self
+    }
+}
+
+/// The pins of the texture feedback node.
+pub struct FeedbackPorts;
+
+impl Ports for FeedbackPorts {
+    fn declare(io: &mut Io) -> Self {
+        RenderPorts::declare_for(io, helio_mats::ProgramRole::Feedback, false);
+        Self
+    }
+}
+
 /// Draws the frame's cables where the simulation left them
 /// ([`crate::simulate::CableStrands`]) as camera-facing ribbons and 3D tubes,
 /// each looking up its definition row by ID.
@@ -136,6 +206,8 @@ pub struct CableTarget {
 /// In a frame with a G-buffer they also write its motion vectors, which the
 /// temporal resolve and motion blur read.
 pub struct CableRenderPass {
+    decls: Vec<PortDecl>,
+    io: RenderPorts,
     /// What the pass is for: drawing the cables, or the texture feedback pass
     /// that re-draws them at a reduced resolution to note which images they
     /// read ([`Self::feedback`], `helio_mats::feedback`).
@@ -284,7 +356,7 @@ impl CableRenderPass {
         });
         let motion_target = |write_mask| {
             target.motion.then_some(Some(wgpu::ColorTargetState {
-                format: gbuffer::VELOCITY_FORMAT.to_wgpu(),
+                format: gbuffer::VELOCITY_FORMAT,
                 blend: None,
                 write_mask,
             }))
@@ -383,7 +455,11 @@ impl CableRenderPass {
             (false, true) => "fs_motion",
             (false, false) => "fs_main",
         };
+        let mut io = Io::default();
+        let ports = RenderPorts::declare_for(&mut io, role, target.motion);
         Self {
+            decls: io.into_ports(),
+            io: ports,
             role,
             feedback_layout,
             target,
@@ -427,21 +503,6 @@ impl CableRenderPass {
     }
 }
 
-impl CableRenderPass {
-    /// What the drawing pass draws over: read and written.
-    fn targets(&self) -> &'static [&'static str] {
-        if self.target.motion {
-            &[
-                helio_frame_api::color::SCENE_COLOR,
-                gbuffer::VELOCITY,
-                gbuffer::DEPTH,
-            ]
-        } else {
-            &[helio_frame_api::color::SCENE_COLOR, gbuffer::DEPTH]
-        }
-    }
-}
-
 impl RenderPass for CableRenderPass {
     fn name(&self) -> &'static str {
         match self.role {
@@ -450,17 +511,12 @@ impl RenderPass for CableRenderPass {
         }
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const BUFFERS: &[&str] = &[
-            "cable_definitions",
-            MESH_VERTICES.name(),
-            MESH_INDICES.name(),
-        ];
-        BUFFERS
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
-        self.rows_live = scene.holds_rows("cable_definition_sources");
+        self.rows_live = scene.holds_rows(CABLE_DEFINITION_SOURCES.name());
         // A cable debug view runs the pass without rows so it can say so (the
         // feedback pass has no debug view).
         self.rows_live
@@ -482,44 +538,18 @@ impl RenderPass for CableRenderPass {
         "Cables"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        match self.role {
-            helio_mats::ProgramRole::Shading => self.targets(),
-            // The frame's depth, final at the feedback slot; no colour.
-            helio_mats::ProgramRole::Feedback => &[gbuffer::DEPTH],
-        }
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        match self.role {
-            helio_mats::ProgramRole::Shading => self.targets(),
-            // The feedback pass writes nothing the frame holds.
-            helio_mats::ProgramRole::Feedback => &[],
-        }
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        if self.role == helio_mats::ProgramRole::Shading {
-            builder.read(helio_frame_api::color::SCENE_COLOR);
-            if self.target.motion {
-                builder.read(gbuffer::VELOCITY);
-            }
-        }
-        builder.read(STRANDS);
-        builder.read(helio_mats::MATERIAL_TEXTURES);
-        builder.read("cable_definitions");
-    }
-
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        let depth = ctx.ports.view(self.io.depth);
         if self.role == helio_mats::ProgramRole::Feedback {
             // A render the pass does not run in opens no render pass at all.
-            if helio_mats::feedback::skips(resources) {
+            if helio_mats::feedback::skips(
+                ctx.ports.texture(self.io.depth),
+                ctx.ports.try_value(self.io.table).as_deref(),
+            ) {
                 return None;
             }
             // No target: the frame's depth, read-only (the pass samples it as
@@ -533,21 +563,13 @@ impl RenderPass for CableRenderPass {
                 multiview_mask: None,
             });
         }
-        let scene_color = resources
-            .get(helio_core::ResourceKey::new(
-                helio_frame_api::color::SCENE_COLOR,
-            ))
-            .unwrap_or(target);
-        let mut views = vec![scene_color];
-        if self.target.motion {
-            views.push(resources.get(helio_core::ResourceKey::new(gbuffer::VELOCITY))?);
-        }
         let attachments = storage.retain_boxed_slice(
-            views
+            [self.io.color, self.io.motion]
                 .into_iter()
-                .map(|view| {
+                .flatten()
+                .map(|port| {
                     Some(wgpu::RenderPassColorAttachment {
-                        view,
+                        view: ctx.ports.view(port),
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -576,15 +598,13 @@ impl RenderPass for CableRenderPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        self.definition_count = definition_count(ctx.scene_buffers);
-        let cables = ctx.registry.get(strands());
+        self.definition_count = definition_count(ctx.rows(self.io.definitions));
+        let cables = ctx.try_value(self.io.strands);
+        let cables = cables.as_deref();
         self.ribbon_count = cables.map_or(0, |cables| cables.ribbon_count);
         self.tube_count = cables.map_or(0, |cables| cables.tube_count);
         self.meshed_count = cables.map_or(0, |cables| cables.meshed_count);
-        let textures_ok = ctx
-            .registry
-            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
-            .is_some();
+        let textures_ok = ctx.try_value(self.io.table).is_some();
         let flags = (u32::from(self.rows_live) * FLAG_ROWS_LIVE)
             | (u32::from(textures_ok) * FLAG_TEXTURES_OK)
             | (u32::from(self.debug_mode == CABLE_SOLID_VIEW) * FLAG_SOLID);
@@ -613,36 +633,25 @@ impl RenderPass for CableRenderPass {
             return Ok(());
         }
         // Without the simulation (a graph that leaves it out) there is
-        // nothing to draw: the empty definitions stand in for its lists.
+        // nothing to draw: the diagnostics view bins no lists.
         let empty = &self.fallback_definitions;
-        let CableStrands {
-            spans,
-            state,
-            strands,
-            span_definitions,
-            copies,
-            draws,
-            ..
-        } = ctx.registry.get(strands()).unwrap_or(CableStrands {
-            spans: empty,
-            state: empty,
-            strands: empty,
-            span_definitions: empty,
-            ribbon_count: 0,
-            tube_count: 0,
-            meshed_count: 0,
-            copies: empty,
-            draws: &[],
-            moving: false,
-        });
-        let definitions = ctx
-            .scene_buffers
-            .get(CABLE_DEFINITIONS.key())
-            .map(|handle| &handle.buffer)
-            .unwrap_or(&self.fallback_definitions);
+        let cables = ctx.try_value(self.io.strands);
+        let (spans, state, strands, span_definitions, copies, draws) = match cables.as_deref() {
+            Some(c) => (
+                &c.spans,
+                &c.state,
+                &c.strands,
+                &c.span_definitions,
+                &c.copies,
+                &c.draws[..],
+            ),
+            None => (empty, empty, empty, empty, empty, &[][..]),
+        };
+        let definitions = ctx.buffer(self.io.definitions);
+        let camera = ctx.camera.clone();
         let key = [
             definitions.clone(),
-            ctx.camera.clone(),
+            camera.clone(),
             strands.clone(),
             spans.clone(),
             state.clone(),
@@ -654,8 +663,8 @@ impl RenderPass for CableRenderPass {
                 layout: &self.bind_group_layout,
                 entries: &[
                     entry(0, &self.uniforms),
-                    entry(1, definitions),
-                    entry(2, ctx.camera),
+                    entry(1, &definitions),
+                    entry(2, &camera),
                     entry(3, strands),
                     entry(4, spans),
                     entry(5, state),
@@ -677,20 +686,25 @@ impl RenderPass for CableRenderPass {
             pass.draw(0..3, 0..1);
             return Ok(());
         }
-        let textures = ctx
-            .registry
-            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures());
-        let Some(textures) = textures else {
+        let Some(table) = ctx.try_value(self.io.table) else {
             return Ok(());
         };
-        if feedback && helio_mats::feedback::skips(ctx.registry) {
+        let views = table.view_refs();
+        let textures = table.bindings(&views);
+        let depth = ctx.view(self.io.depth);
+        if feedback
+            && helio_mats::feedback::skips(
+                ctx.texture(self.io.depth).as_ref(),
+                Some(&table),
+            )
+        {
             // Not a render the feedback pass runs in (its cadence, off, or a multiview frame).
             return Ok(());
         }
         let mut pass = ctx
             .render_cmds()
             .ok_or_else(|| helio_core::Error::ResourceNotFound("cable render pass".into()))?;
-        let bound = (textures.version, feedback.then(|| ctx.depth.clone()));
+        let bound = (textures.version, feedback.then(|| depth.clone()));
         if self.texture_version.as_ref() != Some(&bound) || self.texture_bind_group.is_none() {
             let mut entries = Vec::new();
             self.texture_binding.append_bind_group_entries(
@@ -708,7 +722,7 @@ impl RenderPass for CableRenderPass {
                     &mut entries,
                     0,
                     &textures,
-                    ctx.depth,
+                    &depth,
                 );
             }
             self.texture_bind_group =
@@ -729,7 +743,7 @@ impl RenderPass for CableRenderPass {
                 textures.feedback_origin,
             );
             pass.set_viewport(x, y, width, height, 0.0, 1.0);
-            helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
+            helio_mats::feedback::note_drawn_at(Some(&table), self.feedback_layout.divisor);
         }
         pass.set_bind_group(0, self.bind_group.as_ref().expect("bind group built"), &[]);
         pass.set_bind_group(
@@ -748,15 +762,11 @@ impl RenderPass for CableRenderPass {
             let vertices = self.settings.segments * self.settings.tube_sides * 6;
             pass.draw(0..vertices, 0..self.tube_count);
         }
-        let pool = |key| {
-            ctx.scene_buffers
-                .get(key)
-                .map(|handle| handle.buffer.slice(..))
-        };
+        let (vertices, indices) = (ctx.rows(self.io.vertices), ctx.rows(self.io.indices));
         if let (false, Some(vertices), Some(indices)) = (
             draws.is_empty(),
-            pool(MESH_VERTICES.key()),
-            pool(MESH_INDICES.key()),
+            vertices.as_ref().map(|handle| handle.buffer.slice(..)),
+            indices.as_ref().map(|handle| handle.buffer.slice(..)),
         ) {
             pass.set_pipeline(&self.mesh_pipeline);
             pass.set_vertex_buffer(0, vertices);

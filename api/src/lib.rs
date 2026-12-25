@@ -39,6 +39,12 @@ pub struct CableDefinitionRow {
 pub const CABLE_DEFINITIONS: helio_core::BufferContract<CableDefinitionRow> =
     helio_core::BufferContract::new("cable_definitions");
 
+/// The SceneDB source column the enabled definitions are joined from: the
+/// same layout as [`CableDefinitionRow`]. Its generation changes when a
+/// definition does, and with no live row in it no cable pass runs.
+pub const CABLE_DEFINITION_SOURCES: helio_core::BufferContract<CableDefinitionRow> =
+    helio_core::BufferContract::new("cable_definition_sources");
+
 /// The most bundle lanes one tube cable draws.
 pub const MAX_BUNDLE_LANES: u32 = 64;
 

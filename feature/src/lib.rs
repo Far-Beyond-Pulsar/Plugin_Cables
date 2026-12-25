@@ -16,9 +16,9 @@ mod render;
 mod settings;
 mod simulate;
 mod strands;
-pub use render::{CableRenderPass, CableTarget};
+pub use render::{CableRenderPass, CableTarget, DrawPorts, FeedbackPorts};
 pub use settings::{CABLES, CableSettings};
-pub use simulate::CableSimulatePass;
+pub use simulate::{CableSimulatePass, SimulatePorts};
 
 /// Where the cables draw in [`Slot::Lighting`]: over the finished lighting
 /// (what keeps the lit colour of the surfaces ran), before the sky's
@@ -51,7 +51,6 @@ impl Feature for CablesFeature {
         registrar.consumes(cables_api::CABLE_DEFINITIONS);
         registrar.consumes(helio_mesh_api::MESH_VERTICES);
         registrar.consumes(helio_mesh_api::MESH_INDICES);
-        registrar.node(helio_frame_api::host_input("cable_definitions"));
         registrar.node(
             pass_node(
                 "cables_simulate",
@@ -66,6 +65,7 @@ impl Feature for CablesFeature {
                     Ok(())
                 },
             )
+            .with_ports::<SimulatePorts>()
             .once_per_frame()
             .in_slot(Slot::Prepare, 0),
         );
@@ -86,6 +86,7 @@ impl Feature for CablesFeature {
                     Ok(())
                 },
             )
+            .with_ports::<DrawPorts>()
             .with_marker_after()
             .in_slot(Slot::Lighting, DRAW_ORDER),
         );
@@ -120,6 +121,7 @@ impl Feature for CablesFeature {
                     Ok(())
                 },
             )
+            .with_ports::<FeedbackPorts>()
             .in_slot(Slot::Feedback, 70),
         );
     }

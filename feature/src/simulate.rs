@@ -4,8 +4,16 @@
 
 use std::ops::Range;
 
-use cables_api::{CABLE_DEFINITIONS, CABLE_SPANS};
-use helio_core::{BufferKey, PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use std::sync::Arc;
+
+use cables_api::{CABLE_DEFINITION_SOURCES, CABLE_DEFINITIONS, CABLE_SPANS, CableSpans};
+use helio_core::frame_values::{DEPTH_DRAW_SIGNATURE, fold_depth_draws};
+use helio_core::graph::ports::{
+    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Value,
+};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 
 use crate::CableSettings;
 use crate::strands::{
@@ -19,40 +27,55 @@ const MAX_DEFINITIONS: u32 = 256;
 const MIN_ROWS: u64 = 64;
 /// Cables one workgroup moves (`simulate.wgsl`'s workgroup size).
 const CABLES_PER_GROUP: u32 = 32;
-/// The buffer the enabled definitions are joined from: it changes when a
-/// definition does.
-const DEFINITION_SOURCES: &str = "cable_definition_sources";
-/// The resource a reader of [`strands`] declares.
-pub(crate) const STRANDS: &str = "cable_strands";
-
 /// The frame's cables as [`CableSimulatePass`] leaves them, for the passes
 /// that draw them.
-#[derive(Clone, Copy)]
-pub(crate) struct CableStrands<'a> {
-    pub spans: &'a wgpu::Buffer,
-    pub state: &'a wgpu::Buffer,
+#[derive(Clone)]
+pub(crate) struct CableStrands {
+    pub spans: wgpu::Buffer,
+    pub state: wgpu::Buffer,
     /// The ribbons, then the tubes, then the strands made of a mesh.
-    pub strands: &'a wgpu::Buffer,
+    pub strands: wgpu::Buffer,
     /// Each span's definition row, as its first word, or `u32::MAX`.
-    pub span_definitions: &'a wgpu::Buffer,
+    pub span_definitions: wgpu::Buffer,
     pub ribbon_count: u32,
     pub tube_count: u32,
     pub meshed_count: u32,
     /// The copies of meshes along the last ([`MeshCopy`]), and their draws.
-    pub copies: &'a wgpu::Buffer,
-    pub draws: &'a [MeshDraw],
+    pub copies: wgpu::Buffer,
+    pub draws: Arc<[MeshDraw]>,
     /// Whether any of them is drawn somewhere else than last frame.
     pub moving: bool,
 }
 
-/// Where [`CableStrands`] is published.
-pub(crate) const fn strands<'a>() -> helio_core::ResourceKey<CableStrands<'a>> {
-    helio_core::ResourceKey::new(STRANDS)
+/// Where [`CableStrands`] is published. A frame without a simulation has none,
+/// and nothing to draw.
+pub(crate) const STRANDS: Contract<Value<CableStrands>> =
+    Contract::<Value<CableStrands>>::value("cable_strands", "pulsar.cable_strands");
+
+#[derive(Clone, Copy)]
+pub struct SimulatePorts {
+    definitions: Port<Buffer>,
+    sources: Port<Buffer>,
+    spans: Opt<Value<CableSpans>>,
+    strands: Port<Value<CableStrands>>,
+    signature: Port<Value<u64>>,
+}
+
+impl Ports for SimulatePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            definitions: io.scene(CABLE_DEFINITIONS),
+            sources: io.scene(CABLE_DEFINITION_SOURCES),
+            spans: io.payload(CABLE_SPANS),
+            strands: io.publish("strands", STRANDS),
+            signature: io.contribute("depth_draw_signature", DEPTH_DRAW_SIGNATURE, Access::Cpu),
+        }
+    }
 }
 
 /// How many rows of the joined definitions the shaders search.
-pub(crate) fn definition_count(buffers: &helio_core::SceneBufferProjection) -> u32 {
-    buffers.get(CABLE_DEFINITIONS.key()).map_or(0, |handle| {
+pub(crate) fn definition_count(rows: Option<helio_core::BufferHandle>) -> u32 {
+    rows.map_or(0, |handle| {
         (handle.buffer.size() / std::mem::size_of::<cables_api::CableDefinitionRow>() as u64)
             .min(u64::from(MAX_DEFINITIONS)) as u32
     })
@@ -207,6 +230,8 @@ struct Simulation {
     resolved_against: ResolvedAgainst,
     /// The state before it grew, until its content is carried over.
     outgrown: Option<wgpu::Buffer>,
+    /// The mesh draws as readers hold them.
+    draws: Arc<[MeshDraw]>,
     /// Changes whenever the cables' depth can.
     generation: u64,
     moving: bool,
@@ -215,6 +240,8 @@ struct Simulation {
 /// Moves the frame's cables ([`CABLE_SPANS`]) and publishes them
 /// ([`CableStrands`]). The simulation is the frame's, whatever views draw it.
 pub struct CableSimulatePass {
+    decls: Vec<PortDecl>,
+    io: SimulatePorts,
     pipeline: helio_core::shader::DeferredCompute,
     layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
@@ -297,7 +324,10 @@ impl CableSimulatePass {
                 cache: None,
             },
         );
+        let (decls, io) = SimulatePorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             pipeline,
             layout,
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
@@ -329,6 +359,7 @@ impl CableSimulatePass {
                 unresolved: true,
                 resolved_against: None,
                 outgrown: None,
+                draws: Arc::from([]),
                 generation: 0,
                 moving: false,
             },
@@ -354,18 +385,12 @@ impl RenderPass for CableSimulatePass {
         "CableSimulatePass"
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &["cable_definitions", DEFINITION_SOURCES]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
-        scene.holds_rows(DEFINITION_SOURCES)
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read("cable_definitions");
-        builder.write_buffer(STRANDS);
-        builder.write_buffer(helio_core::resource_keys::DEPTH_DRAW_SIGNATURE);
+        scene.holds_rows(CABLE_DEFINITION_SOURCES.name())
     }
 
     /// A rebuilt graph (a resize, a changed setting) keeps its cables where
@@ -382,38 +407,36 @@ impl RenderPass for CableSimulatePass {
         true
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        // SAFETY: the buffers are the pass's own, which outlives the frame;
-        // `publish(&self)` cannot say so (as `ObjectBatchPass::publish`).
-        let sim: &'a Simulation = unsafe { std::mem::transmute(&self.simulation) };
-        frame.write(
-            strands(),
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        let sim = &self.simulation;
+        ports.publish(
+            self.io.strands,
             CableStrands {
-                spans: &sim.spans.buffer,
-                state: &sim.state.buffer,
-                strands: &sim.list.buffer,
-                span_definitions: &sim.definitions.buffer,
+                spans: sim.spans.buffer.clone(),
+                state: sim.state.buffer.clone(),
+                strands: sim.list.buffer.clone(),
+                span_definitions: sim.definitions.buffer.clone(),
                 ribbon_count: sim.strands.ribbons.len() as u32,
                 tube_count: sim.strands.tubes.len() as u32,
                 meshed_count: sim.strands.meshed.len() as u32,
-                copies: &sim.copies.buffer,
-                draws: &sim.strands.draws,
+                copies: sim.copies.buffer.clone(),
+                draws: sim.draws.clone(),
                 moving: sim.moving,
             },
-            "CableSimulatePass",
         );
         // Cables move with neither the camera nor a scene row changing, and
         // they are in the depth: a pyramid of it is stale once they have.
-        helio_core::resource_keys::fold_depth_draw_signature(
-            frame,
-            sim.generation,
-            "CableSimulatePass",
-        );
+        let prior = if ports.read().written(self.io.signature) {
+            *ports.read().value(self.io.signature)
+        } else {
+            0
+        };
+        ports.publish(self.io.signature, fold_depth_draws(prior, sim.generation));
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let sim = &mut self.simulation;
-        let spans = ctx.scene_buffers.payload(&CABLE_SPANS);
+        let spans = ctx.try_value(self.io.spans);
         if sim
             .strands
             .update(spans, ctx.world_origin, self.settings.max_strands)
@@ -429,6 +452,7 @@ impl RenderPass for CableSimulatePass {
                 .concat(),
             );
             sim.copies.upload(ctx, &sim.strands.copies);
+            sim.draws = sim.strands.draws.iter().cloned().collect();
             let ids = sim.strands.spans.iter().map(|span| span.id);
             if !ids.clone().eq(sim.ids.iter().copied()) {
                 sim.ids = ids.collect();
@@ -452,24 +476,21 @@ impl RenderPass for CableSimulatePass {
                 );
             }
         }
-        let definitions = [BufferKey::of(DEFINITION_SOURCES), CABLE_DEFINITIONS.key()]
-            .into_iter()
-            .find_map(|key| ctx.scene_buffers.get(key))
+        let definitions = ctx
+            .rows(self.io.sources)
+            .or_else(|| ctx.rows(self.io.definitions))
             .map_or(0, |handle| {
                 handle.content_generation ^ handle.epoch.rotate_left(32)
             });
-        let count = definition_count(ctx.scene_buffers);
-        let against: ResolvedAgainst =
-            ctx.scene_buffers
-                .get(CABLE_DEFINITIONS.key())
-                .map(|handle| {
-                    (
-                        handle.buffer.clone(),
-                        handle.epoch,
-                        handle.content_generation,
-                        count,
-                    )
-                });
+        let count = definition_count(ctx.rows(self.io.definitions));
+        let against: ResolvedAgainst = ctx.rows(self.io.definitions).map(|handle| {
+            (
+                handle.buffer.clone(),
+                handle.epoch,
+                handle.content_generation,
+                count,
+            )
+        });
         if against != sim.resolved_against {
             sim.unresolved = true;
             sim.resolved_against = against;
@@ -500,7 +521,7 @@ impl RenderPass for CableSimulatePass {
                     time: ctx.time,
                     steps: self.plan.steps,
                     span_count: sim.strands.spans.len() as u32,
-                    definition_count: definition_count(ctx.scene_buffers),
+                    definition_count: count,
                 }),
             );
         }
@@ -508,12 +529,13 @@ impl RenderPass for CableSimulatePass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let definitions_rows = ctx.rows(self.io.definitions);
         let sim = &mut self.simulation;
         let mut cmds = ctx.compute_cmds();
         if let Some(old) = sim.outgrown.take() {
             cmds.copy_buffer_to_buffer(&old, 0, &sim.state.buffer, 0, old.size());
         }
-        let Some(definitions) = ctx.scene_buffers.get(CABLE_DEFINITIONS.key()) else {
+        let Some(definitions) = definitions_rows else {
             return Ok(());
         };
         // Ahead of the simulation, which reads the rows.
