@@ -5,6 +5,23 @@ use super::*;
 use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore};
 use pulsar_scenedb_derive::SceneStore;
 
+/// Wind keeps a cable moving on the frame clock: with a still camera and no
+/// edit, only an animated-content registration keeps a realtime viewport
+/// drawing it.
+pub fn wind_live(world: &pulsar_scenedb::World) -> bool {
+    world.query::<&CableComponent>().any(|(instance, cable)| {
+        cable.enabled
+            && cable.id != 0
+            && cable.is_windy()
+            && pulsar_scene_model::attachments::is_enabled(world, instance)
+    })
+}
+
+/// The changes that can change [`wind_live`]'s answer.
+pub fn watch_wind(world: &pulsar_scenedb::World) -> pulsar_scenedb::ChangeCursor {
+    world.open_change_cursor::<CableComponent>()
+}
+
 impl CableComponent {
     fn tile_path(&self) -> Option<std::path::PathBuf> {
         if let Some(reference) = self.tile_texture.asset_ref() {
@@ -219,6 +236,32 @@ pub fn render_features() -> helio_feature_api::FeatureSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_enabled_windy_cable_keeps_the_viewport_drawing() {
+        let mut world = pulsar_scenedb::World::new();
+        let (owner, entity) = (world.spawn(), world.spawn());
+        world.insert(
+            entity,
+            pulsar_scene_model::attachments::ComponentOwner::new(owner, true),
+        );
+        let windy = CableComponent {
+            wind_strength: 1.0,
+            wind_speed: 1.0,
+            wind_direction: [1.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let still = CableComponent {
+            wind_strength: 0.0,
+            ..windy.clone()
+        };
+        world.insert(entity, still);
+        assert!(!wind_live(&world));
+        world.insert(entity, windy);
+        assert!(wind_live(&world));
+        pulsar_scene_model::attachments::set_enabled(&mut world, entity, false);
+        assert!(!wind_live(&world), "a disabled instance holds still");
+    }
 
     #[test]
     fn a_scene_saved_before_the_alpha_cutoff_keeps_half() {

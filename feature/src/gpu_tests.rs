@@ -65,12 +65,18 @@ struct Feed {
 
 struct FeedPorts {
     table: Port<Value<MaterialTable>>,
+    /// The frame's depth is the one handed to `execute`, as the passes that
+    /// draw the level's geometry take it. With only the cables drawing into
+    /// it the graph would allocate its own, and the test would read a depth
+    /// nothing was drawn into.
+    _depth: Port<Texture>,
 }
 
 impl Ports for FeedPorts {
     fn declare(io: &mut Io) -> Self {
         Self {
             table: io.publish("material_textures", helio_mats::MATERIAL_TABLE),
+            _depth: io.host_target("depth", gbuffer::DEPTH),
         }
     }
 }
