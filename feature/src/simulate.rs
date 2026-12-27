@@ -391,6 +391,15 @@ impl RenderPass for CableSimulatePass {
         scene.holds_rows(CABLE_DEFINITION_SOURCES.name())
     }
 
+    /// A swung cable comes to rest with a still camera and no edit.
+    fn needs_frame(&self) -> bool {
+        self.simulation.strands.settling()
+    }
+
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        self.simulation.strands.halt();
+    }
+
     /// A rebuilt graph (a resize, a changed setting) keeps its cables where
     /// they swing.
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {

@@ -147,6 +147,8 @@ pub(crate) struct Strands {
     /// Whether the last run left cables on the move: they are drawn there
     /// once more with nothing moving before the simulation stops.
     moved: bool,
+    /// Whether the last plan took steps: none while the clock stands still.
+    advancing: bool,
     /// The frame origin of the last run.
     origin: DVec3,
 }
@@ -263,6 +265,18 @@ impl Strands {
         true
     }
 
+    /// Whether cables without wind are still coming to rest, so further
+    /// frames are wanted though nothing changes. Windy ones never rest: they
+    /// are animated content, which only a realtime view draws.
+    pub fn settling(&self) -> bool {
+        !self.windy && self.advancing && (self.unsettled > 0.0 || self.moved)
+    }
+
+    /// The pass left the frame: nothing runs until it plans again.
+    pub fn halt(&mut self) {
+        self.advancing = false;
+    }
+
     /// What this frame runs, `delta` seconds after the last. `definitions`
     /// changes with the cable definitions' content.
     pub fn plan(&mut self, definitions: u64, origin: DVec3, delta: f32) -> Plan {
@@ -271,6 +285,7 @@ impl Strands {
         }
         if self.spans.is_empty() {
             self.moved = false;
+            self.advancing = false;
             return Plan::default();
         }
         // Set by `update` and above this very frame, so an end moved while the
@@ -284,6 +299,7 @@ impl Strands {
         };
         let steps = (delta / STEP).ceil() as u32;
         let steps = steps.min(MAX_STEPS);
+        self.advancing = steps > 0;
         let moving = steps > 0 || disturbed;
         let run = moving || self.moved;
         self.moved = moving;
@@ -347,6 +363,31 @@ mod tests {
         (0..10_000)
             .position(|_| !strands.plan(1, origin, FRAME).run)
             .expect("a cable without wind comes to rest")
+    }
+
+    #[test]
+    fn a_settling_cable_asks_for_frames_and_a_resting_or_frozen_one_does_not() {
+        let mut strands = Strands::default();
+        assert!(!strands.settling());
+        let cable = span(1, [0.0; 3], [4.0, 0.0, 0.0]);
+        strands.update(published(&[cable]), DVec3::ZERO, 100);
+        strands.plan(1, DVec3::ZERO, FRAME);
+        assert!(strands.settling());
+        let mut frames = 0;
+        while strands.settling() {
+            strands.plan(1, DVec3::ZERO, FRAME);
+            frames += 1;
+            assert!(frames < 10_000, "it comes to rest");
+        }
+        assert!(
+            !strands.plan(1, DVec3::ZERO, FRAME).run,
+            "the resting frame was drawn"
+        );
+
+        let moved = span(1, [0.0, 1.0, 0.0], [4.0, 0.0, 0.0]);
+        strands.update(published(&[moved]), DVec3::ZERO, 100);
+        strands.plan(1, DVec3::ZERO, 0.0);
+        assert!(!strands.settling(), "a standing clock runs nothing more");
     }
 
     #[test]
