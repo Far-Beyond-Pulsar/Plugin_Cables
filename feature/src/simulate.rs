@@ -129,6 +129,11 @@ struct SimUniforms {
     steps: u32,
     span_count: u32,
     definition_count: u32,
+    /// The level's wind: [`cables_api::CableWind::push`] and `gust`.
+    wind: [f32; 4],
+    /// What the time is multiplied by for the angle of its gusts, then
+    /// padding.
+    gusts: [f32; 4],
 }
 
 /// A GPU list of rows that doubles when it runs out.
@@ -519,6 +524,7 @@ impl RenderPass for CableSimulatePass {
         sim.moving = self.plan.moving;
         if self.plan.run {
             sim.generation += 1;
+            let wind = sim.strands.wind;
             ctx.write_buffer(
                 &self.uniforms,
                 0,
@@ -529,6 +535,8 @@ impl RenderPass for CableSimulatePass {
                     steps: self.plan.steps,
                     span_count: sim.strands.spans.len() as u32,
                     definition_count: count,
+                    wind: [wind.push[0], wind.push[1], wind.push[2], wind.gust],
+                    gusts: [wind.gusts_per_second * std::f32::consts::TAU, 0.0, 0.0, 0.0],
                 }),
             );
         }
@@ -657,7 +665,10 @@ mod tests {
         let mut strands = Strands::default();
         let mut mirrors = [Vec::new(), Vec::new(), Vec::new()];
         let mut upload = |spans: &[CableSpan]| {
-            let payload = Some(Arc::new(CableSpans(spans.to_vec())));
+            let payload = Some(Arc::new(CableSpans {
+                spans: spans.to_vec(),
+                ..Default::default()
+            }));
             assert!(strands.update(payload, DVec3::ZERO, 65_536));
             let list = [strands.ribbons.as_slice(), &strands.tubes, &strands.meshed].concat();
             [
@@ -694,7 +705,7 @@ mod tests {
         .validate(&module)
         .expect("the shader validates");
         // The records as WGSL lays them out.
-        assert_eq!(std::mem::size_of::<SimUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<SimUniforms>(), 64);
         assert_eq!(std::mem::size_of::<SpanRow>(), 48);
         assert!(source.contains(&format!("@workgroup_size({CABLES_PER_GROUP})")));
     }
@@ -716,7 +727,7 @@ mod tests {
             ),
             (
                 std::mem::offset_of!(Row, wind_strength),
-                "* (max(fword(definition_words[d + {}u]), 0.0) * GRAVITY)",
+                "let strength = max(fword(definition_words[d + {}u]), 0.0) * GRAVITY;",
             ),
             (
                 std::mem::offset_of!(Row, wind_direction_speed),
@@ -724,7 +735,7 @@ mod tests {
             ),
             (
                 std::mem::offset_of!(Row, wind_direction_speed) + 12,
-                "let gust_speed = max(fword(definition_words[d + {}u]), 0.0);",
+                "let gust_speed = select(u.gusts.x, max(fword(definition_words[d + {}u]), 0.0), has_own);",
             ),
         ] {
             let read = read.replace("{}", &(offset / 4).to_string());

@@ -12,14 +12,19 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         },
     );
     // Wind moves cables on the frame clock.
-    p.add(
-        engine_backend::subsystems::render::AnimatedContentRegistration {
-            origin: p.origin(),
-            name: "cables.wind",
-            watch: cables_component::watch_wind,
-            animated: cables_component::wind_live,
-        },
-    );
+    for (name, watch) in [
+        ("cables.wind", cables_component::watch_wind as fn(&_) -> _),
+        ("cables.level_wind", cables_component::watch_level_wind),
+    ] {
+        p.add(
+            engine_backend::subsystems::render::AnimatedContentRegistration {
+                origin: p.origin(),
+                name,
+                watch,
+                animated: cables_component::wind_live,
+            },
+        );
+    }
     // The project's `cables` settings group.
     p.add(
         pulsar_settings::project::rendering::SettingsGroupRegistration {
