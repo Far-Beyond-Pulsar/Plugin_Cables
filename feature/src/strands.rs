@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use cables_api::{CableKey, CableMesh, CableSpan, CableSpans, MAX_BUNDLE_LANES};
+use cables_api::{CableKey, CableMesh, CableSpan, CableSpans, CableWind, MAX_BUNDLE_LANES};
 use glam::{DVec3, Vec3};
 
 /// Links along each simulated cable. The drawing's segments follow a curve
@@ -131,6 +131,8 @@ pub(crate) struct Strands {
     epoch: u32,
     published: Option<Arc<CableSpans>>,
     pub spans: Vec<SpanRow>,
+    /// The level's, on those without their own.
+    pub wind: CableWind,
     pub ribbons: Vec<Strand>,
     /// The strands drawn as round tubes, and those made of a mesh.
     pub tubes: Vec<Strand>,
@@ -177,7 +179,10 @@ impl Strands {
         if same {
             return false;
         }
-        let list: &[CableSpan] = spans.as_ref().map_or(&[], |spans| &spans.0);
+        self.wind = spans
+            .as_ref()
+            .map_or_else(Default::default, |spans| spans.wind);
+        let list: &[CableSpan] = spans.as_ref().map_or(&[], |spans| &spans.spans);
         let shown: std::collections::HashSet<CableKey> = list.iter().map(|span| span.key).collect();
         self.held.retain(|key, held| {
             let kept = shown.contains(key);
@@ -355,7 +360,10 @@ mod tests {
     }
 
     fn published(spans: &[CableSpan]) -> Option<Arc<CableSpans>> {
-        Some(Arc::new(CableSpans(spans.to_vec())))
+        Some(Arc::new(CableSpans {
+            spans: spans.to_vec(),
+            ..Default::default()
+        }))
     }
 
     /// Frames until nothing runs.

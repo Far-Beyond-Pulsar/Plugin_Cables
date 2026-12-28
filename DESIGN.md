@@ -75,8 +75,12 @@ many rounds as the lengths need: one for a calm cable, up to eight.
   hang as exactly that parabola, so a settled cable is the authored shape
   (measured within 0.02% of the span, 0.6% for a sag of zero, where the
   solver's give shows).
-- Wind is an acceleration: at strength 1 the strongest gust weighs as much as
-  the cable, so a slack cable swings wide and a taut one barely moves.
+- Wind is an acceleration, so a slack cable swings wide and a taut one barely
+  moves. A cable's own wind swings it to and fro: at strength 1 the strongest
+  gust weighs as much as the cable. One without a wind direction hangs in the
+  level's wind (`pulsar_air`), which leans it over and swings it by its gusts:
+  at strength 1 a wind of 10 m/s weighs as much as the cable, and twice the
+  speed pushes four times as hard.
 - State is kept per cable (`CableKey`, the two connectors) in a slot of one GPU
   buffer, 864 bytes, which doubles and carries its content over. A slot's epoch
   keeps a new cable from starting with a removed one's motion. A rebuilt graph

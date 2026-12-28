@@ -9,10 +9,11 @@ use pulsar_scenedb_derive::SceneStore;
 /// edit, only an animated-content registration keeps a realtime viewport
 /// drawing it.
 pub fn wind_live(world: &pulsar_scenedb::World) -> bool {
+    let wind = pulsar_air::wind(world);
     world.query::<&CableComponent>().any(|(instance, cable)| {
         cable.enabled
             && cable.id != 0
-            && cable.is_windy()
+            && cable.is_windy(wind)
             && pulsar_scene_model::attachments::is_enabled(world, instance)
     })
 }
@@ -20,6 +21,11 @@ pub fn wind_live(world: &pulsar_scenedb::World) -> bool {
 /// The changes that can change [`wind_live`]'s answer.
 pub fn watch_wind(world: &pulsar_scenedb::World) -> pulsar_scenedb::ChangeCursor {
     world.open_change_cursor::<CableComponent>()
+}
+
+/// Those of the level's wind, which can change it too.
+pub fn watch_level_wind(world: &pulsar_scenedb::World) -> pulsar_scenedb::ChangeCursor {
+    pulsar_air::watch(world).unwrap_or_else(|| watch_wind(world))
 }
 
 impl CableComponent {
@@ -293,10 +299,25 @@ mod tests {
     fn only_wind_that_blows_keeps_a_cable_awake() {
         let blown = CableComponent {
             wind_strength: 1.0,
+            wind_direction: [1.0, 0.0, 0.0],
             ..Default::default()
         };
-        assert!(blown.is_windy());
-        assert!(!CableComponent::default().is_windy());
+        let level = |speed: f32| {
+            Some(pulsar_air::Wind {
+                velocity: glam::Vec3::X * speed,
+                gust_amplitude: 0.5,
+                gust_frequency: 0.2,
+            })
+        };
+        assert!(blown.is_windy(None));
+        assert!(blown.is_windy(level(0.0)), "in its own");
+        assert!(!CableComponent::default().is_windy(level(5.0)));
+        let joins = CableComponent {
+            wind_direction: [0.0; 3],
+            ..blown.clone()
+        };
+        assert!(joins.is_windy(level(5.0)));
+        assert!(!joins.is_windy(level(0.0)) && !joins.is_windy(None));
         for still in [
             CableComponent {
                 wind_speed: 0.0,
@@ -307,7 +328,7 @@ mod tests {
                 ..blown.clone()
             },
         ] {
-            assert!(!still.is_windy());
+            assert!(!still.is_windy(None));
         }
     }
 

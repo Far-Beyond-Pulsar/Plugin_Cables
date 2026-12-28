@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use cables_api::{CABLE_SPANS, CableMesh, CableSpan, CableSpans, MAX_BUNDLE_LANES};
+use cables_api::{CABLE_SPANS, CableMesh, CableSpan, CableSpans, CableWind, MAX_BUNDLE_LANES};
 use engine_backend::scene::{SpaceProducer, SpaceTable};
 use glam::{DVec3, Vec3};
 use helio_mesh_api::{OwnedGeometryWant, OwnedGeometryWants};
@@ -98,6 +98,16 @@ pub fn pair_cables(world: &World, origin: DVec3) -> Pairing {
     Paired::of(world, origin).pairing
 }
 
+/// `wind` as it pushes a cable. Air pushes with the square of its speed: at
+/// 10 m/s as hard as the cable is heavy.
+fn push_of(wind: pulsar_air::Wind) -> CableWind {
+    CableWind {
+        push: (wind.velocity * wind.velocity.length() * 0.01).to_array(),
+        gust: wind.gust_amplitude,
+        gusts_per_second: wind.gust_frequency,
+    }
+}
+
 /// A connector's end: its object's world position in the frame's space.
 fn end_of(world: &World, owner: Entity, origin: DVec3) -> Option<[f32; 3]> {
     let at = world_matrix_of(world, owner)?.w_axis.truncate() - origin;
@@ -158,6 +168,8 @@ impl Paired {
 
     fn pair(&mut self, world: &World, origin: DVec3) {
         let visible = |owner| is_shown(world, owner);
+        let wind = pulsar_air::wind(world);
+        self.pairing.spans.wind = wind.map(push_of).unwrap_or_default();
 
         let mut cables: Vec<_> = enabled_components::<CableComponent>(world)
             .filter(|(_, owner, cable)| cable.enabled && cable.id != 0 && visible(*owner))
@@ -175,7 +187,7 @@ impl Paired {
                 tube,
                 mesh: crate::mesh::resolved(world, instance, cable),
                 droop: cable.droop.clamp(0.0, 1.0),
-                windy: cable.is_windy(),
+                windy: cable.is_windy(wind),
                 lanes: if tube {
                     cable.bundle_count.clamp(1, MAX_BUNDLE_LANES)
                 } else {
@@ -241,7 +253,7 @@ impl Paired {
             }
             for (i, (first, from, a)) in points.iter().enumerate() {
                 for (second, to, b) in &points[i + 1..] {
-                    let span = pairing.spans.0.len();
+                    let span = pairing.spans.spans.len();
                     if span == MAX_SPANS {
                         return;
                     }
@@ -259,7 +271,7 @@ impl Paired {
                     };
                     fit_copies(&mut cable, definition.droop);
                     self.droops.push(definition.droop);
-                    pairing.spans.0.push(cable);
+                    pairing.spans.spans.push(cable);
                 }
             }
         }
@@ -295,6 +307,8 @@ pub struct CableSync {
     spans: Arc<CableSpans>,
     paired: Paired,
     origin: DVec3,
+    /// The level's.
+    wind: Option<pulsar_air::Wind>,
     cursors: Vec<(Followed, ChangeCursor)>,
     changes: Vec<ComponentChange>,
     /// How many times the world was paired.
@@ -309,6 +323,7 @@ impl Default for CableSync {
             spans: Arc::new(CableSpans::default()),
             paired: Paired::default(),
             origin: DVec3::ZERO,
+            wind: None,
             cursors: Vec::new(),
             changes: Vec::new(),
             #[cfg(test)]
@@ -320,7 +335,10 @@ impl Default for CableSync {
 impl CableSync {
     /// Bring the spans up to `world`, relative to `origin`.
     fn update(&mut self, world: &World, origin: DVec3) {
+        let wind = pulsar_air::wind(world);
+        let another = wind != std::mem::replace(&mut self.wind, wind);
         match self.follow(world) {
+            _ if another => self.pair(world, origin),
             Step::Moved(moved) if origin == self.origin => {
                 for index in moved {
                     let connector = &self.paired.connectors[index];
@@ -340,7 +358,7 @@ impl CableSync {
                     // Copies the spans once if a pass still holds them.
                     let spans = Arc::make_mut(&mut self.spans);
                     for &(index, is_to) in &connector.spans {
-                        let span = &mut spans.0[index];
+                        let span = &mut spans.spans[index];
                         if is_to {
                             span.to = at;
                         } else {
@@ -560,7 +578,9 @@ mod tests {
 
         place(&world, objects[5], [4.0, 2.0, 3.0]);
         sync.update(&world, DVec3::ZERO);
-        let changed: Vec<usize> = (0..8).filter(|&i| before.0[i] != sync.spans.0[i]).collect();
+        let changed: Vec<usize> = (0..8)
+            .filter(|&i| before.spans[i] != sync.spans.spans[i])
+            .collect();
         assert_eq!(changed.len(), 1);
         assert_eq!(sync.pairs, 1);
         assert_as_paired(&sync, &world);
@@ -599,7 +619,7 @@ mod tests {
         world.insert(instance, OwnedGeometryWants(vec![want.clone()]));
         let mut sync = CableSync::default();
         sync.update(&world, DVec3::ZERO);
-        assert_eq!(sync.spans.0[0].mesh, None);
+        assert_eq!(sync.spans.spans[0].mesh, None);
 
         want.publish(Some(Arc::new(helio_mesh_api::OwnedGeometryInfo {
             mesh: helio_mesh_api::OwnedMesh {
@@ -613,12 +633,12 @@ mod tests {
             sections: Arc::new([]),
         })));
         sync.update(&world, DVec3::ZERO);
-        let short = sync.spans.0[0].mesh.expect("loaded").copies;
+        let short = sync.spans.spans[0].mesh.expect("loaded").copies;
         assert_eq!(sync.pairs, 2);
 
         place(&world, objects[1], [40.0, 0.0, 1.0]);
         sync.update(&world, DVec3::ZERO);
-        assert!(sync.spans.0[0].mesh.unwrap().copies > short);
+        assert!(sync.spans.spans[0].mesh.unwrap().copies > short);
         assert_eq!(sync.pairs, 2);
         assert_as_paired(&sync, &world);
     }
@@ -631,7 +651,7 @@ mod tests {
         let mut check = |sync: &mut CableSync, world: &World, origin: DVec3, spans: usize| {
             sync.update(world, origin);
             pairs += 1;
-            assert_eq!((sync.pairs, sync.spans.0.len()), (pairs, spans));
+            assert_eq!((sync.pairs, sync.spans.spans.len()), (pairs, spans));
             assert_as_paired(sync, world);
         };
         check(&mut sync, &world, DVec3::ZERO, 3);

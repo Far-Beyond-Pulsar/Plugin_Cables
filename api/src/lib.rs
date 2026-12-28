@@ -87,18 +87,34 @@ pub struct CableSpan {
     pub lanes: u32,
     /// What a tube is drawn as, when not as a round section.
     pub mesh: Option<CableMesh>,
-    /// The definition's wind moves the cable, so it never comes to rest.
+    /// A wind moves the cable, its definition's or the level's, so it never
+    /// comes to rest.
     pub windy: bool,
 }
 
 /// The frame's cables ([`CABLE_SPANS`]): every pair of connectors that share
 /// the ID of an enabled definition.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct CableSpans(pub Vec<CableSpan>);
+pub struct CableSpans {
+    pub spans: Vec<CableSpan>,
+    /// What moves those whose definition has no wind of its own (a
+    /// `wind_direction_speed` without a direction).
+    pub wind: CableWind,
+}
+
+/// The level's wind as it pushes a cable whose `wind_strength` is 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CableWind {
+    /// As a share of the cable's weight.
+    pub push: [f32; 3],
+    /// How much a gust adds to that, as a share of it.
+    pub gust: f32,
+    pub gusts_per_second: f32,
+}
 
 impl CableSpans {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.spans.is_empty()
     }
 }
 

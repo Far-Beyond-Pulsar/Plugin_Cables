@@ -151,13 +151,17 @@ pub struct CableComponent {
     /// Rest-shape sag as a fraction of span length.
     #[property(min = 0.0, max = 1.0, step = 0.001, category = "Simulation")]
     pub droop: f32,
-    /// Wind direction in world space. Zero uses the project's wind direction.
+    /// The direction of the cable's own wind, in world space. Zero: it hangs
+    /// in the level's wind (World Settings).
     #[property(category = "Simulation")]
     pub wind_direction: [f32; 3],
-    /// How hard the wind pushes, times the wind direction: at 1 the strongest
-    /// gust weighs as much as the cable.
+    /// How hard the wind pushes. Its own: at 1 the strongest gust weighs as
+    /// much as the cable, times the direction's length. The level's: at 1 a
+    /// wind of 10 m/s does, one twice as fast four times as much. 0: no wind
+    /// moves it, and it costs no simulation once it hangs still.
     #[property(min = 0.0, max = 100.0, step = 0.01, category = "Simulation")]
     pub wind_strength: f32,
+    /// How fast the gusts of its own wind follow each other.
     #[property(min = 0.0, max = 100.0, step = 0.01, category = "Simulation")]
     pub wind_speed: f32,
     /// Another value starts the cable over from a straight span
@@ -220,7 +224,7 @@ impl Default for CableComponent {
             bundle_count: 1,
             bundle_spacing: 0.05,
             droop: 0.04,
-            wind_direction: [1.0, 0.0, 0.0],
+            wind_direction: [0.0; 3],
             wind_strength: 0.0,
             wind_speed: 1.0,
             reset_revision: SimulationReset::default(),
@@ -229,10 +233,15 @@ impl Default for CableComponent {
 }
 
 impl CableComponent {
-    /// Whether wind keeps this cable moving: one without comes to rest and
-    /// costs no simulation.
-    pub fn is_windy(&self) -> bool {
-        self.wind_strength > 0.0 && self.wind_speed > 0.0 && self.wind_direction != [0.0; 3]
+    /// Whether wind keeps this cable moving in a level with this `wind`: one
+    /// without comes to rest and costs no simulation.
+    pub fn is_windy(&self, wind: Option<pulsar_air::Wind>) -> bool {
+        let blows = if self.wind_direction == [0.0; 3] {
+            wind.is_some_and(|wind| wind.velocity != Default::default())
+        } else {
+            self.wind_speed > 0.0
+        };
+        blows && self.wind_strength > 0.0
     }
 }
 

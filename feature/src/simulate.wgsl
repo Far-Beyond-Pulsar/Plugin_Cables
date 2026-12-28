@@ -15,6 +15,11 @@ struct SimUniforms {
     steps: u32,
     span_count: u32,
     definition_count: u32,
+    // The level's wind on a cable of strength 1: a share of its weight, and
+    // how much of that a gust adds.
+    wind: vec4<f32>,
+    // x: the angle its gusts turn in a second.
+    gusts: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
@@ -146,10 +151,16 @@ fn simulate(@builtin(global_invocation_id) invocation: vec3<u32>) {
         }
     }
 
-    let wind = bitcast<vec3<f32>>(vec3<u32>(
-        definition_words[d + 8u], definition_words[d + 9u], definition_words[d + 10u]))
-        * (max(fword(definition_words[d + 7u]), 0.0) * GRAVITY);
-    let gust_speed = max(fword(definition_words[d + 11u]), 0.0);
+    // A cable's own wind only swings it; the level's leans it over, and swings
+    // it by its gusts.
+    let own = bitcast<vec3<f32>>(vec3<u32>(
+        definition_words[d + 8u], definition_words[d + 9u], definition_words[d + 10u]));
+    let has_own = any(own != vec3<f32>(0.0));
+    let strength = max(fword(definition_words[d + 7u]), 0.0) * GRAVITY;
+    let wind = select(u.wind.xyz, own, has_own) * strength;
+    let steady = select(1.0, 0.0, has_own);
+    let gust = select(u.wind.w, 1.0, has_own);
+    let gust_speed = select(u.gusts.x, max(fword(definition_words[d + 11u]), 0.0), has_own);
     let keep = exp(-DAMPING * u.step);
     for (var s = 0u; s < u.steps; s++) {
         // What is left of the frame after this step.
@@ -159,7 +170,7 @@ fn simulate(@builtin(global_invocation_id) invocation: vec3<u32>) {
         measure_links(chord, droop * extent);
         var before = x;
         for (var i = 1u; i < LINKS; i++) {
-            let push = wind * sin(gust_at + along(i) * 7.0) - vec3<f32>(0.0, GRAVITY, 0.0);
+            let push = wind * (steady + gust * sin(gust_at + along(i) * 7.0)) - vec3<f32>(0.0, GRAVITY, 0.0);
             v[i] = (v[i] + push * u.step) * keep;
             x[i] += v[i] * u.step;
         }

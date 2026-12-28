@@ -401,7 +401,10 @@ impl Stage {
     }
 
     fn publish(&mut self, spans: &[CableSpan]) {
-        self.spans = Some(Arc::new(CableSpans(spans.to_vec())));
+        self.spans = Some(Arc::new(CableSpans {
+            spans: spans.to_vec(),
+            ..Default::default()
+        }));
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut CableDefinitionRow)) {
@@ -694,6 +697,50 @@ fn a_shaken_cable_keeps_its_length() {
         println!("frames of {delta} s: a link is off by {worst:.5} at most");
         assert!(worst < most, "frames of {delta} s: {worst}");
     }
+}
+
+/// The level's wind leans a cable without its own over, as far as it pushes:
+/// as hard as the cable is heavy, it hangs half way to the side. Its gusts
+/// swing it, and one with its own wind does not feel it.
+#[test]
+fn the_levels_wind_leans_a_cable_over() {
+    let joins = CableDefinitionRow {
+        droop: 0.2,
+        wind_strength: 1.0,
+        ..definition()
+    };
+    let mut cable = span(1, Vec3::ZERO, Vec3::X * 4.0);
+    cable.windy = true;
+    let mut stage = Stage::new(joins, &[cable]);
+    let blow = |stage: &mut Stage, gust: f32| {
+        stage.spans = Some(Arc::new(CableSpans {
+            spans: vec![cable],
+            wind: cables_api::CableWind {
+                push: [0.0, 0.0, 1.0],
+                gust,
+                gusts_per_second: 0.5,
+            },
+        }));
+    };
+    let middle = |stage: &Stage| stage.points(0, 0)[LINKS as usize / 2];
+    blow(&mut stage, 0.0);
+    stage.run(9.0);
+    let leans = middle(&stage);
+    assert!(leans.y < -0.4, "{leans}");
+    assert!((leans.z / -leans.y - 1.0).abs() < 0.02, "{leans}");
+
+    blow(&mut stage, 0.5);
+    let mut reach = [f32::MAX, f32::MIN];
+    for _ in 0..240 {
+        stage.frame(FRAME);
+        let z = middle(&stage).z;
+        reach = [reach[0].min(z), reach[1].max(z)];
+    }
+    assert!(reach[1] - reach[0] > 0.05, "{reach:?}");
+
+    stage.edit(|row| row.wind_direction_speed = [0.0, 1e-3, 0.0, 1.0]);
+    stage.run(9.0);
+    assert!(middle(&stage).z.abs() < 0.01, "{}", middle(&stage));
 }
 
 /// The depth signature says when a depth pyramid is stale: every frame that
