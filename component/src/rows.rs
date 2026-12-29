@@ -307,6 +307,7 @@ mod tests {
                 velocity: glam::Vec3::X * speed,
                 gust_amplitude: 0.5,
                 gust_frequency: 0.2,
+                gust_size: 20.0,
             })
         };
         assert!(blown.is_windy(None));
