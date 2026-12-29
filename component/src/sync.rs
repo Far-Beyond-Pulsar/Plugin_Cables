@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use cables_api::{CABLE_SPANS, CableMesh, CableSpan, CableSpans, CableWind, MAX_BUNDLE_LANES};
+use cables_api::{CABLE_SPANS, CableMesh, CableSpan, CableSpans, MAX_BUNDLE_LANES};
 use engine_backend::scene::{SpaceProducer, SpaceTable};
 use glam::{DVec3, Vec3};
 use helio_mesh_api::{OwnedGeometryWant, OwnedGeometryWants};
@@ -98,16 +98,6 @@ pub fn pair_cables(world: &World, origin: DVec3) -> Pairing {
     Paired::of(world, origin).pairing
 }
 
-/// `wind` as it pushes a cable. Air pushes with the square of its speed: at
-/// 10 m/s as hard as the cable is heavy.
-fn push_of(wind: pulsar_air::Wind) -> CableWind {
-    CableWind {
-        push: (wind.velocity * wind.velocity.length() * 0.01).to_array(),
-        gust: wind.gust_amplitude,
-        gusts_per_second: wind.gust_frequency,
-    }
-}
-
 /// A connector's end: its object's world position in the frame's space.
 fn end_of(world: &World, owner: Entity, origin: DVec3) -> Option<[f32; 3]> {
     let at = world_matrix_of(world, owner)?.w_axis.truncate() - origin;
@@ -168,9 +158,7 @@ impl Paired {
 
     fn pair(&mut self, world: &World, origin: DVec3) {
         let visible = |owner| is_shown(world, owner);
-        let wind = pulsar_air::wind(world);
-        self.pairing.spans.wind = wind.map(push_of).unwrap_or_default();
-
+        let level_blows = crate::level_blows(world);
         let mut cables: Vec<_> = enabled_components::<CableComponent>(world)
             .filter(|(_, owner, cable)| cable.enabled && cable.id != 0 && visible(*owner))
             .map(|(instance, _, cable)| (instance, cable))
@@ -187,7 +175,7 @@ impl Paired {
                 tube,
                 mesh: crate::mesh::resolved(world, instance, cable),
                 droop: cable.droop.clamp(0.0, 1.0),
-                windy: cable.is_windy(wind),
+                windy: cable.is_windy(level_blows),
                 lanes: if tube {
                     cable.bundle_count.clamp(1, MAX_BUNDLE_LANES)
                 } else {
@@ -307,8 +295,8 @@ pub struct CableSync {
     spans: Arc<CableSpans>,
     paired: Paired,
     origin: DVec3,
-    /// The level's.
-    wind: Option<pulsar_air::Wind>,
+    /// Whether the level's wind does.
+    blows: bool,
     cursors: Vec<(Followed, ChangeCursor)>,
     changes: Vec<ComponentChange>,
     /// How many times the world was paired.
@@ -323,7 +311,7 @@ impl Default for CableSync {
             spans: Arc::new(CableSpans::default()),
             paired: Paired::default(),
             origin: DVec3::ZERO,
-            wind: None,
+            blows: false,
             cursors: Vec::new(),
             changes: Vec::new(),
             #[cfg(test)]
@@ -335,8 +323,9 @@ impl Default for CableSync {
 impl CableSync {
     /// Bring the spans up to `world`, relative to `origin`.
     fn update(&mut self, world: &World, origin: DVec3) {
-        let wind = pulsar_air::wind(world);
-        let another = wind != std::mem::replace(&mut self.wind, wind);
+        // How it blows is the frame's: only whether decides which cables rest.
+        let blows = crate::level_blows(world);
+        let another = blows != std::mem::replace(&mut self.blows, blows);
         match self.follow(world) {
             _ if another => self.pair(world, origin),
             Step::Moved(moved) if origin == self.origin => {

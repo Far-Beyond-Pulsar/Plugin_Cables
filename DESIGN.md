@@ -78,9 +78,12 @@ many rounds as the lengths need: one for a calm cable, up to eight.
 - Wind is an acceleration, so a slack cable swings wide and a taut one barely
   moves. A cable's own wind swings it to and fro: at strength 1 the strongest
   gust weighs as much as the cable. One without a wind direction hangs in the
-  level's wind (`pulsar_air`), which leans it over and swings it by its gusts:
-  at strength 1 a wind of 10 m/s weighs as much as the cable, and twice the
-  speed pushes four times as hard.
+  frame's wind (`helio_frame_api::wind`), which leans it over: at strength 1 a
+  wind of 10 m/s weighs as much as the cable, and twice the speed pushes four
+  times as hard. Each point is pushed by the air where it is, so a gust that
+  crosses a row of cables swings one after another, with the grass below them.
+  The game's side only says whether the level's wind blows at all, which
+  decides whether a cable may come to rest; another wind pairs nothing again.
 - State is kept per cable (`CableKey`, the two connectors) in a slot of one GPU
   buffer, 864 bytes, which doubles and carries its content over. A slot's epoch
   keeps a new cable from starting with a removed one's motion. A rebuilt graph

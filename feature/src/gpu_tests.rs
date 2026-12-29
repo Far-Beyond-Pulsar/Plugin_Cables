@@ -12,12 +12,12 @@ use cables_api::{
 };
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use helio_core::frame_values::DEPTH_DRAW_SIGNATURE;
-use helio_core::graph::ports::{Access, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::graph::ports::{Access, Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
 use helio_core::{
     BufferHandle, GpuCameraUniforms, PassContext, PortReads, RenderGraph, RenderPass,
     SceneBufferProjection, SceneInput, ScenePayloads,
 };
-use helio_frame_api::{color::SCENE_COLOR, gbuffer};
+use helio_frame_api::{color::SCENE_COLOR, gbuffer, wind};
 use helio_mats::{MaterialBindingConfig, MaterialBindingMode, MaterialTable, MaterialTextureTable};
 use helio_mesh_api::{MESH_INDICES, MESH_VERTICES, PackedVertex};
 
@@ -56,15 +56,19 @@ struct Noted {
     span_definitions: Option<wgpu::Buffer>,
 }
 
-/// Stands for the materials plugin: publishes the material texture table.
+/// Stands for the materials plugin and the level's wind: publishes the material
+/// texture table and the frame's wind.
 struct Feed {
     decls: Vec<PortDecl>,
+    wind_port: Port<Buffer>,
+    wind: wgpu::Buffer,
     table_port: Port<Value<MaterialTable>>,
     table: MaterialTable,
 }
 
 struct FeedPorts {
     table: Port<Value<MaterialTable>>,
+    wind: Port<Buffer>,
     /// The frame's depth is the one handed to `execute`, as the passes that
     /// draw the level's geometry take it. With only the cables drawing into
     /// it the graph would allocate its own, and the test would read a depth
@@ -76,6 +80,7 @@ impl Ports for FeedPorts {
     fn declare(io: &mut Io) -> Self {
         Self {
             table: io.publish("material_textures", helio_mats::MATERIAL_TABLE),
+            wind: io.publish("wind", wind::FRAME),
             _depth: io.host_target("depth", gbuffer::DEPTH),
         }
     }
@@ -83,7 +88,7 @@ impl Ports for FeedPorts {
 
 impl Feed {
     /// A table of one white-less texture over `words` buffers.
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, wind: &wgpu::Buffer) -> Self {
         let (decls, ports) = FeedPorts::declared(Vec::new());
         let words = buffer(device, &[0; 64]);
         let image = device
@@ -111,6 +116,8 @@ impl Feed {
         table.version = 1;
         Self {
             decls,
+            wind_port: ports.wind,
+            wind: wind.clone(),
             table_port: ports.table,
             table,
         }
@@ -126,6 +133,7 @@ impl RenderPass for Feed {
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
         ctx.publish_value(self.table_port, self.table.clone());
+        ctx.publish_buffer(self.wind_port, &self.wind);
         Ok(())
     }
 }
@@ -202,6 +210,8 @@ impl RenderPass for Note {
 }
 
 struct Stage {
+    /// The frame's wind (`FrameWind`), zeros without one.
+    wind: wgpu::Buffer,
     /// The meshes' vertex and index pools, when there are any.
     pools: Vec<wgpu::Buffer>,
     device: Arc<wgpu::Device>,
@@ -300,8 +310,8 @@ fn graph(
     device: &Arc<wgpu::Device>,
     queue: &Arc<wgpu::Queue>,
     noted: &Arc<Mutex<Noted>>,
-    color: &wgpu::Texture,
-    motion: &wgpu::Texture,
+    [color, motion]: [&wgpu::Texture; 2],
+    wind: &wgpu::Buffer,
     clipped: bool,
 ) -> RenderGraph {
     let binding = MaterialBindingConfig {
@@ -311,7 +321,7 @@ fn graph(
     let settings = CableSettings::default();
     let mut graph = RenderGraph::new(device, queue);
     graph.set_scene_color_format(COLOR);
-    graph.add_pass(Box::new(Feed::new(device, queue)));
+    graph.add_pass(Box::new(Feed::new(device, queue, wind)));
     graph.add_pass(Box::new(CableSimulatePass::new(device, settings)));
     graph.add_pass(Box::new(CableRenderPass::new(
         device,
@@ -371,8 +381,15 @@ impl Stage {
         camera.prev_view_proj = camera.view_proj;
         let color = texture(COLOR);
         let motion = texture(gbuffer::VELOCITY_FORMAT);
+        let wind = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: wind::FRAME_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let mut stage = Self {
-            graph: graph(&device, &queue, &noted, &color, &motion, false),
+            graph: graph(&device, &queue, &noted, [&color, &motion], &wind, false),
+            wind,
             noted,
             color,
             motion,
@@ -405,6 +422,30 @@ impl Stage {
             spans: spans.to_vec(),
             ..Default::default()
         }));
+    }
+
+    /// The level's wind blows at `velocity`, its strongest gust `gusts` times
+    /// as hard again. They are 20 m wide and have gone `gone` m along +X, the
+    /// last `step` of them since the frame before.
+    fn blow(&self, velocity: Vec3, gusts: f32, gone: f32, step: f32) {
+        let scale = |size: f32, faster: f32| {
+            let part = -gone * faster / size;
+            let moved = step * faster / size;
+            [
+                0.0, 0.0, 0.0, size, part, 0.0, 0.0, 0.0, moved, 0.0, 0.0, 0.0,
+            ]
+        };
+        let words = [
+            &[velocity.x, velocity.y, velocity.z, gusts][..],
+            &scale(20.0, 1.0),
+            &scale(80.0, 1.4),
+            // (How far the air has gone: a cable goes nowhere.)
+            &[0.0; 4],
+        ]
+        .concat();
+        assert_eq!(size_of_val(words.as_slice()) as u64, wind::FRAME_BYTES);
+        self.queue
+            .write_buffer(&self.wind, 0, bytemuck::cast_slice(&words));
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut CableDefinitionRow)) {
@@ -700,8 +741,8 @@ fn a_shaken_cable_keeps_its_length() {
 }
 
 /// The level's wind leans a cable without its own over, as far as it pushes:
-/// as hard as the cable is heavy, it hangs half way to the side. Its gusts
-/// swing it, and one with its own wind does not feel it.
+/// at 10 m/s as hard as the cable is heavy, so it hangs half way to the side.
+/// One with its own wind does not feel it.
 #[test]
 fn the_levels_wind_leans_a_cable_over() {
     let joins = CableDefinitionRow {
@@ -712,35 +753,75 @@ fn the_levels_wind_leans_a_cable_over() {
     let mut cable = span(1, Vec3::ZERO, Vec3::X * 4.0);
     cable.windy = true;
     let mut stage = Stage::new(joins, &[cable]);
-    let blow = |stage: &mut Stage, gust: f32| {
-        stage.spans = Some(Arc::new(CableSpans {
-            spans: vec![cable],
-            wind: cables_api::CableWind {
-                push: [0.0, 0.0, 1.0],
-                gust,
-                gusts_per_second: 0.5,
-            },
-        }));
-    };
     let middle = |stage: &Stage| stage.points(0, 0)[LINKS as usize / 2];
-    blow(&mut stage, 0.0);
+    stage.blow(Vec3::Z * 10.0, 0.0, 0.0, 0.0);
     stage.run(9.0);
     let leans = middle(&stage);
     assert!(leans.y < -0.4, "{leans}");
     assert!((leans.z / -leans.y - 1.0).abs() < 0.02, "{leans}");
 
-    blow(&mut stage, 0.5);
-    let mut reach = [f32::MAX, f32::MIN];
-    for _ in 0..240 {
-        stage.frame(FRAME);
-        let z = middle(&stage).z;
-        reach = [reach[0].min(z), reach[1].max(z)];
-    }
-    assert!(reach[1] - reach[0] > 0.05, "{reach:?}");
-
     stage.edit(|row| row.wind_direction_speed = [0.0, 1e-3, 0.0, 1.0]);
     stage.run(9.0);
     assert!(middle(&stage).z.abs() < 0.01, "{}", middle(&stage));
+}
+
+/// A gust that travels along a row of cables swings one after another, and
+/// two that hang in the same air alike.
+#[test]
+fn a_gust_reaches_one_cable_after_another() {
+    let joins = CableDefinitionRow {
+        droop: 0.2,
+        wind_strength: 1.0,
+        ..definition()
+    };
+    // Across the way the gusts go, so each is whole in one.
+    let cables: Vec<_> = [0.0, 0.0, 10.0]
+        .into_iter()
+        .zip([1, 3, 5])
+        .map(|(x, key)| {
+            let from = Vec3::new(x, 0.0, 0.0);
+            let mut cable = span(key, from, from + Vec3::Z * 4.0);
+            cable.windy = true;
+            cable
+        })
+        .collect();
+    let mut stage = Stage::new(joins, &cables);
+    // 10 m/s: from the first to the last in one second.
+    let (speed, seconds) = (10.0, 24.0);
+    let mut leans = [const { Vec::new() }; 3];
+    for frame in 1..=(seconds / FRAME) as u32 {
+        let step = speed * FRAME;
+        stage.blow(Vec3::X * 7.0, 1.0, frame as f32 * step, step);
+        stage.frame(FRAME);
+        // Reading back costs more than the frame: ten times a second does.
+        if frame % 6 == 0 {
+            for (slot, leans) in (0..).zip(&mut leans) {
+                leans.push(stage.points(slot, 0)[LINKS as usize / 2].x);
+            }
+        }
+    }
+    assert_eq!(leans[0], leans[1]);
+    // Past the first four seconds, in which they lean over.
+    let alike = |later: usize| {
+        let (a, b) = (&leans[0][40..leans[0].len() - 20], &leans[2][40 + later..]);
+        let mean = |of: &[f32]| of.iter().sum::<f32>() / of.len() as f32;
+        let b = &b[..a.len()];
+        let (ma, mb) = (mean(a), mean(b));
+        let sum = |of: &dyn Fn(f32, f32) -> f32| -> f32 {
+            a.iter().zip(b).map(|(a, b)| of(a - ma, b - mb)).sum()
+        };
+        sum(&|a, b| a * b) / (sum(&|a, _| a * a) * sum(&|_, b| b * b)).sqrt()
+    };
+    let likeness: Vec<f32> = (0..=20).map(alike).collect();
+    println!("how alike they swing, by tenths of a second later: {likeness:.2?}");
+    let best = (0..=20).max_by(|a, b| likeness[*a].total_cmp(&likeness[*b]));
+    // The patches go 1.4 times as fast as the gusts.
+    assert!((7..=10).contains(&best.unwrap()), "{best:?}");
+    assert!(likeness[best.unwrap()] > 0.9 && likeness[0] < 0.6);
+    let swing = leans[0][40..]
+        .iter()
+        .fold([f32::MAX, f32::MIN], |m, &x| [m[0].min(x), m[1].max(x)]);
+    assert!(swing[1] - swing[0] > 0.1, "{swing:?}");
 }
 
 /// The depth signature says when a depth pyramid is stale: every frame that
@@ -906,8 +987,8 @@ fn a_clipped_view_cuts_cables_at_its_plane() {
         &stage.device,
         &stage.queue,
         &stage.noted,
-        &stage.color,
-        &stage.motion,
+        [&stage.color, &stage.motion],
+        &stage.wind,
         true,
     );
     stage.camera.clip_plane = [1.0, 0.0, 0.0, 0.0];

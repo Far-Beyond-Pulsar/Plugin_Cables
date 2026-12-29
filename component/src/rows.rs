@@ -9,11 +9,11 @@ use pulsar_scenedb_derive::SceneStore;
 /// edit, only an animated-content registration keeps a realtime viewport
 /// drawing it.
 pub fn wind_live(world: &pulsar_scenedb::World) -> bool {
-    let wind = pulsar_air::wind(world);
+    let level_blows = crate::level_blows(world);
     world.query::<&CableComponent>().any(|(instance, cable)| {
         cable.enabled
             && cable.id != 0
-            && cable.is_windy(wind)
+            && cable.is_windy(level_blows)
             && pulsar_scene_model::attachments::is_enabled(world, instance)
     })
 }
@@ -302,23 +302,13 @@ mod tests {
             wind_direction: [1.0, 0.0, 0.0],
             ..Default::default()
         };
-        let level = |speed: f32| {
-            Some(pulsar_air::Wind {
-                velocity: glam::Vec3::X * speed,
-                gust_amplitude: 0.5,
-                gust_frequency: 0.2,
-                gust_size: 20.0,
-            })
-        };
-        assert!(blown.is_windy(None));
-        assert!(blown.is_windy(level(0.0)), "in its own");
-        assert!(!CableComponent::default().is_windy(level(5.0)));
+        assert!(blown.is_windy(false), "in its own");
+        assert!(!CableComponent::default().is_windy(true));
         let joins = CableComponent {
             wind_direction: [0.0; 3],
             ..blown.clone()
         };
-        assert!(joins.is_windy(level(5.0)));
-        assert!(!joins.is_windy(level(0.0)) && !joins.is_windy(None));
+        assert!(joins.is_windy(true) && !joins.is_windy(false));
         for still in [
             CableComponent {
                 wind_speed: 0.0,
@@ -329,7 +319,7 @@ mod tests {
                 ..blown.clone()
             },
         ] {
-            assert!(!still.is_windy(None));
+            assert!(!still.is_windy(false));
         }
     }
 
