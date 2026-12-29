@@ -439,6 +439,8 @@ impl Stage {
             &[velocity.x, velocity.y, velocity.z, gusts][..],
             &scale(20.0, 1.0),
             &scale(80.0, 1.4),
+            // (How far the air has gone: a cable goes nowhere.)
+            &[0.0; 4],
         ]
         .concat();
         assert_eq!(size_of_val(words.as_slice()) as u64, wind::FRAME_BYTES);
