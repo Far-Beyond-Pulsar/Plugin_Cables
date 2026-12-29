@@ -8,6 +8,8 @@
 // points evenly spread along the span. Equal weights hang from equally spaced
 // points as exactly that parabola, so a settled cable is the authored shape.
 
+//!use frame_wind
+
 struct SimUniforms {
     origin_shift: vec3<f32>,
     step: f32,
@@ -15,11 +17,6 @@ struct SimUniforms {
     steps: u32,
     span_count: u32,
     definition_count: u32,
-    // The level's wind on a cable of strength 1: a share of its weight, and
-    // how much of that a gust adds.
-    wind: vec4<f32>,
-    // x: the angle its gusts turn in a second.
-    gusts: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
@@ -28,6 +25,7 @@ struct SimUniforms {
 @group(0) @binding(3) var<storage, read_write> state: array<vec4<u32>>;
 // Each cable's definition row (`cables_resolve.wgsl`).
 @group(0) @binding(4) var<storage, read> span_definitions: array<u32>;
+@group(0) @binding(5) var<uniform> frame_wind: FrameWind;
 
 // @common
 
@@ -37,6 +35,9 @@ const DAMPING: f32 = 1.5;
 // How fast the droop follows the authored one, per second: a cable reset to a
 // straight span lets out its sag, and an edited sag is not a snap.
 const DROOP_RATE: f32 = 6.0;
+// Air pushes with the square of its speed: at 10 m/s as hard as a cable of
+// strength 1 is heavy.
+const PUSH: f32 = 0.01;
 // The links' give, relative to a point's weight over one step: enough to keep
 // a taut chain's system solvable in single precision, too little to see.
 const COMPLIANCE: f32 = 1e-5;
@@ -50,6 +51,8 @@ const JUMP: f32 = 2.0;
 var<private> x: array<vec3<f32>, POINTS>;
 var<private> v: array<vec3<f32>, POINTS>;
 var<private> rest: array<f32, LINKS>;
+// The level's wind on each point, at the start of the frame and at its end.
+var<private> pushed: array<array<vec3<f32>, 2>, POINTS>;
 
 // Point `t` of the way along a span drooping by `sag` in the middle.
 fn hanging(chord: vec3<f32>, sag: f32, t: f32) -> vec3<f32> {
@@ -64,6 +67,10 @@ fn measure_links(chord: vec3<f32>, sag: f32) {
     for (var i = 0u; i < LINKS; i++) {
         rest[i] = distance(hanging(chord, sag, along(i)), hanging(chord, sag, along(i + 1u)));
     }
+}
+
+fn push_of(wind: vec3<f32>) -> vec3<f32> {
+    return wind * (length(wind) * PUSH);
 }
 
 // Moves the free points so that every link has its length. `force` holds what
@@ -151,16 +158,19 @@ fn simulate(@builtin(global_invocation_id) invocation: vec3<u32>) {
         }
     }
 
-    // A cable's own wind only swings it; the level's leans it over, and swings
-    // it by its gusts.
+    // A cable's own wind only swings it to and fro. The level's leans it over,
+    // and each part of it more while a gust passes there.
     let own = bitcast<vec3<f32>>(vec3<u32>(
         definition_words[d + 8u], definition_words[d + 9u], definition_words[d + 10u]));
     let has_own = any(own != vec3<f32>(0.0));
     let strength = max(fword(definition_words[d + 7u]), 0.0) * GRAVITY;
-    let wind = select(u.wind.xyz, own, has_own) * strength;
-    let steady = select(1.0, 0.0, has_own);
-    let gust = select(u.wind.w, 1.0, has_own);
-    let gust_speed = select(u.gusts.x, max(fword(definition_words[d + 11u]), 0.0), has_own);
+    let gust_speed = max(fword(definition_words[d + 11u]), 0.0);
+    if !has_own && strength > 0.0 && u.steps > 0u {
+        for (var i = 1u; i < LINKS; i++) {
+            let air = wind_air(frame_wind, span.start + x[i]);
+            pushed[i] = array(push_of(air.velocity_before), push_of(air.velocity));
+        }
+    }
     let keep = exp(-DAMPING * u.step);
     for (var s = 0u; s < u.steps; s++) {
         // What is left of the frame after this step.
@@ -170,7 +180,9 @@ fn simulate(@builtin(global_invocation_id) invocation: vec3<u32>) {
         measure_links(chord, droop * extent);
         var before = x;
         for (var i = 1u; i < LINKS; i++) {
-            let push = wind * (steady + gust * sin(gust_at + along(i) * 7.0)) - vec3<f32>(0.0, GRAVITY, 0.0);
+            let level = mix(pushed[i][1], pushed[i][0], left / f32(u.steps));
+            let wind = select(level, own * sin(gust_at + along(i) * 7.0), has_own);
+            let push = wind * strength - vec3<f32>(0.0, GRAVITY, 0.0);
             v[i] = (v[i] + push * u.step) * keep;
             x[i] += v[i] * u.step;
         }

@@ -59,6 +59,7 @@ impl Feature for CablesFeature {
                 "Moves the cables: their sag, wind and swing after their connectors.",
                 |build| {
                     let settings = settings_of(build.env);
+                    helio_frame_api::wind::request(build)?;
                     build
                         .graph
                         .add_pass(Box::new(CableSimulatePass::new(build.env.device, settings)));

@@ -232,12 +232,18 @@ impl Default for CableComponent {
     }
 }
 
+/// Whether the level in `world` has a wind that is not calm.
+pub fn level_blows(world: &pulsar_scenedb::World) -> bool {
+    pulsar_air::wind(world).is_some_and(|wind| wind.velocity != Default::default())
+}
+
 impl CableComponent {
-    /// Whether wind keeps this cable moving in a level with this `wind`: one
-    /// without comes to rest and costs no simulation.
-    pub fn is_windy(&self, wind: Option<pulsar_air::Wind>) -> bool {
+    /// Whether wind keeps this cable moving in a level whose own wind blows or
+    /// does not ([`level_blows`]): one without comes to rest and costs no
+    /// simulation.
+    pub fn is_windy(&self, level_blows: bool) -> bool {
         let blows = if self.wind_direction == [0.0; 3] {
-            wind.is_some_and(|wind| wind.velocity != Default::default())
+            level_blows
         } else {
             self.wind_speed > 0.0
         };

@@ -12,6 +12,7 @@ use helio_core::graph::ports::{Access, Buffer, Contract, Io, Opt, Port, PortDecl
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
+use helio_frame_api::wind;
 
 use crate::CableSettings;
 use crate::strands::{
@@ -55,6 +56,8 @@ pub struct SimulatePorts {
     definitions: Port<Buffer>,
     sources: Port<Buffer>,
     spans: Opt<Value<CableSpans>>,
+    /// Zeros without one: still air.
+    wind: Port<Buffer>,
     strands: Port<Value<CableStrands>>,
     signature: Port<Value<u64>>,
 }
@@ -65,6 +68,7 @@ impl Ports for SimulatePorts {
             definitions: io.scene(CABLE_DEFINITIONS),
             sources: io.scene(CABLE_DEFINITION_SOURCES),
             spans: io.payload(CABLE_SPANS),
+            wind: io.optional(wind::FRAME.name, wind::FRAME),
             strands: io.publish("strands", STRANDS),
             signature: io.contribute("depth_draw_signature", DEPTH_DRAW_SIGNATURE, Access::Cpu),
         }
@@ -129,11 +133,6 @@ struct SimUniforms {
     steps: u32,
     span_count: u32,
     definition_count: u32,
-    /// The level's wind: [`cables_api::CableWind::push`] and `gust`.
-    wind: [f32; 4],
-    /// What the time is multiplied by for the angle of its gusts, then
-    /// padding.
-    gusts: [f32; 4],
 }
 
 /// A GPU list of rows that doubles when it runs out.
@@ -252,7 +251,7 @@ pub struct CableSimulatePass {
     settings: CableSettings,
     overflow_reported: bool,
     plan: Plan,
-    bound: Option<([wgpu::Buffer; 4], wgpu::BindGroup)>,
+    bound: Option<([wgpu::Buffer; 5], wgpu::BindGroup)>,
     resolve: helio_core::shader::DeferredCompute,
     resolve_layout: wgpu::BindGroupLayout,
     resolve_uniforms: wgpu::Buffer,
@@ -280,6 +279,7 @@ impl CableSimulatePass {
                 entry(2, storage(true)),
                 entry(3, storage(false)),
                 entry(4, storage(true)),
+                entry(5, wgpu::BufferBindingType::Uniform),
             ],
         });
         let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -310,7 +310,12 @@ impl CableSimulatePass {
                 cache: None,
             },
         );
-        let shader = helio_core::shader::module(device, "Cable simulation", &simulate_wgsl());
+        let shader = helio_core::shader::module_with(
+            device,
+            "Cable simulation",
+            &simulate_wgsl(),
+            &[wind::SNIPPET],
+        );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Cable simulation layout"),
             bind_group_layouts: &[Some(&layout)],
@@ -524,7 +529,6 @@ impl RenderPass for CableSimulatePass {
         sim.moving = self.plan.moving;
         if self.plan.run {
             sim.generation += 1;
-            let wind = sim.strands.wind;
             ctx.write_buffer(
                 &self.uniforms,
                 0,
@@ -535,8 +539,6 @@ impl RenderPass for CableSimulatePass {
                     steps: self.plan.steps,
                     span_count: sim.strands.spans.len() as u32,
                     definition_count: count,
-                    wind: [wind.push[0], wind.push[1], wind.push[2], wind.gust],
-                    gusts: [wind.gusts_per_second * std::f32::consts::TAU, 0.0, 0.0, 0.0],
                 }),
             );
         }
@@ -545,6 +547,7 @@ impl RenderPass for CableSimulatePass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let definitions_rows = ctx.rows(self.io.definitions);
+        let frame_wind = ctx.buffer(self.io.wind);
         let sim = &mut self.simulation;
         let mut cmds = ctx.compute_cmds();
         if let Some(old) = sim.outgrown.take() {
@@ -591,6 +594,7 @@ impl RenderPass for CableSimulatePass {
             sim.spans.buffer.clone(),
             sim.state.buffer.clone(),
             sim.definitions.buffer.clone(),
+            frame_wind,
         ];
         if self.bound.as_ref().map(|(key, _)| key) != Some(&key) {
             let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -602,6 +606,7 @@ impl RenderPass for CableSimulatePass {
                     crate::render::entry(2, &key[1]),
                     crate::render::entry(3, &key[2]),
                     crate::render::entry(4, &key[3]),
+                    crate::render::entry(5, &key[4]),
                 ],
             });
             self.bound = Some((key, group));
@@ -696,6 +701,7 @@ mod tests {
     #[test]
     fn the_simulation_validates_as_compiled() {
         let source = simulate_wgsl();
+        let source = helio_core::shader::resolve_with(&source, &[wind::SNIPPET]).into_owned();
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("the shader parses: {}", e.emit_to_string(&source)));
         naga::valid::Validator::new(
@@ -705,7 +711,7 @@ mod tests {
         .validate(&module)
         .expect("the shader validates");
         // The records as WGSL lays them out.
-        assert_eq!(std::mem::size_of::<SimUniforms>(), 64);
+        assert_eq!(std::mem::size_of::<SimUniforms>(), 32);
         assert_eq!(std::mem::size_of::<SpanRow>(), 48);
         assert!(source.contains(&format!("@workgroup_size({CABLES_PER_GROUP})")));
     }
@@ -735,7 +741,7 @@ mod tests {
             ),
             (
                 std::mem::offset_of!(Row, wind_direction_speed) + 12,
-                "let gust_speed = select(u.gusts.x, max(fword(definition_words[d + {}u]), 0.0), has_own);",
+                "let gust_speed = max(fword(definition_words[d + {}u]), 0.0);",
             ),
         ] {
             let read = read.replace("{}", &(offset / 4).to_string());
