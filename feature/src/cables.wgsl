@@ -414,7 +414,7 @@ fn fs_motion(in: VertexOut) -> ColorAndMotion {
     var out: ColorAndMotion;
     out.color = surface(in);
     out.motion = gbuffer_motion(
-        camera.proj, camera.view, in.clip.xy, in.clip.z, in.world, in.before, u.viewport, u.moving);
+        camera.proj, in.clip.xy, in.clip.z, in.before, u.viewport, u.moving);
     return out;
 }
 
