@@ -1,7 +1,8 @@
 //! The cables' host settings, described once (as `helio_settings` describes
 //! the renderer's).
 
-use helio_settings::{Choice, Group, Resolved, choice, pick};
+use helio_settings::{choice, pick, Choice, Group, Resolved};
+use helio_settings::{following, quality_preset};
 
 const QUALITIES: &[Choice] = &[
     choice("low", "Low"),
@@ -17,14 +18,17 @@ pub static CABLES: Group = Group {
     title: "Cables",
     description: "How finely cables are drawn, and how many",
     settings: &[
-        pick(
-            "quality",
-            "Cable Smoothness",
-            "Quality",
-            QUALITIES,
-            "high",
-            "Segments along each strand and sides around each tube: Low 16 and 6, Medium 24 \
+        following(
+            quality_preset!(Text: "low", "medium", "high", "ultra"),
+            pick(
+                "quality",
+                "Cable Smoothness",
+                "Quality",
+                QUALITIES,
+                "high",
+                "Segments along each strand and sides around each tube: Low 16 and 6, Medium 24 \
              and 8, High 32 and 12, Ultra 48 and 16. Vertex cost rises with both",
+            ),
         ),
         pick(
             "max_strands",
