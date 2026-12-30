@@ -373,10 +373,16 @@ fn fs_debug(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             color = vec4<f32>(1.0, 0.0, 1.0, 1.0);
         }
     }
-    return color;
+    return vec4<f32>(helio_scene_color(color.rgb, camera.view_info.z), color.a);
 }
 
+// The cable's colour as the scene colour holds it.
 fn surface(in: VertexOut) -> vec4<f32> {
+    let shaded = shade(in);
+    return vec4<f32>(helio_scene_color(shaded.rgb, camera.view_info.z), shaded.a);
+}
+
+fn shade(in: VertexOut) -> vec4<f32> {
     if (HELIO_VIEW_CLIP && helio_view_clipped(camera.view_info.y, camera.clip_plane, in.world)) { discard; }
     if ((u.flags & FLAG_SOLID) != 0u) { return vec4<f32>(1.0, 0.0, 1.0, 1.0); }
     var texel = vec4<f32>(1.0);
