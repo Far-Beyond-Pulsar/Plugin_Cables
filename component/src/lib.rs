@@ -76,7 +76,6 @@ const _: () = {
         serialize_json_with = reset_to_json,
         deserialize_json_with = reset_from_json
     )]
-    #[allow(dead_code)]
     type Registered = SimulationReset;
 };
 
