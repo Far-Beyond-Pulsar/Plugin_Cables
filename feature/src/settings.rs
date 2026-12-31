@@ -1,7 +1,7 @@
 //! The cables' host settings, described once (as `helio_settings` describes
 //! the renderer's).
 
-use helio_settings::{choice, pick, Choice, Group, Resolved};
+use helio_settings::{Choice, Group, Resolved, choice, pick};
 use helio_settings::{following, quality_preset};
 
 const QUALITIES: &[Choice] = &[
