@@ -213,7 +213,6 @@ pub struct CableRenderPass {
     role: helio_mats::ProgramRole,
     /// The feedback pass's resolution (`helio_mats::FeedbackLayout`, the table's).
     feedback_layout: helio_mats::FeedbackLayout,
-    target: CableTarget,
     ribbon_pipeline: wgpu::RenderPipeline,
     tube_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
@@ -461,7 +460,6 @@ impl CableRenderPass {
             io: ports,
             role,
             feedback_layout,
-            target,
             ribbon_pipeline: pipeline("GPU cable ribbons", &layout, "vs_ribbon", fragment, true),
             tube_pipeline: pipeline("GPU cable tubes", &layout, "vs_tube", fragment, true),
             mesh_pipeline: pipeline("GPU cable meshes", &layout, "vs_mesh", fragment, true),
