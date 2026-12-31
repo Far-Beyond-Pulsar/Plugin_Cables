@@ -11,7 +11,6 @@ helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-frame-api = { workspace = true }
 helio-settings = { workspace = true }
-pulsar_scenedb = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 helio-mats = { workspace = true }
@@ -21,9 +20,9 @@ wgpu = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-half = "2"
-naga = { version = "31", features = ["wgsl-in"] }
-pollster = "0.4"
+half = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in"] }
+pollster = { workspace = true }
 
 [lints]
 workspace = true
