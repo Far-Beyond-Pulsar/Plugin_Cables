@@ -166,7 +166,7 @@ pub struct CableComponent {
     pub wind_speed: f32,
     /// Another value starts the cable over from a straight span
     /// ([`CableComponent::reset_simulation`]).
-    #[property(display_name = "Reset Simulation", category = "Simulation")]
+    #[property(label = "Reset Simulation", category = "Simulation")]
     pub reset_revision: SimulationReset,
 }
 
