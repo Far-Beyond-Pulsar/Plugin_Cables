@@ -21,9 +21,9 @@ wgpu = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-half = "2"
-naga = { version = "31", features = ["wgsl-in"] }
-pollster = "0.4"
+half = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in"] }
+pollster = { workspace = true }
 
 [lints]
 workspace = true
