@@ -1,7 +1,7 @@
 //! What the cables plugin registers for a game that draws (and the editor). A
 //! dedicated server is built without it.
 
-use helio_component::texture_assets::TextureBindingRegistration;
+use helio_textures::texture_assets::TextureBindingRegistration;
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(
