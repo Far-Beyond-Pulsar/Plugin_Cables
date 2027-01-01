@@ -120,7 +120,7 @@ fn definition_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_n
     let component = unsafe { &*(data as *const CableComponent) };
     let texture_slot = if component.enabled && component.surface == CableSurface::TileTexture {
         component.tile_path().map_or(u32::MAX, |path| {
-            helio_component::texture_assets::texture_slot(
+            helio_textures::texture_assets::texture_slot(
                 &component.tile_image,
                 &path.to_string_lossy(),
                 component.texture_options(),
@@ -151,7 +151,7 @@ fn collect_cable_handles(value: *const (), out: &mut Vec<pulsar_scenedb::handle_
         .as_deref()
         .and_then(std::path::Path::to_str)
         .unwrap_or_default();
-    helio_component::texture_assets::collect_texture(path, out);
+    helio_textures::texture_assets::collect_texture(path, out);
 }
 
 /// Resolve the authored tile texture through the shared texture asset flow.
@@ -159,7 +159,7 @@ pub fn bind_cable_texture(cable: &mut CableComponent, view: &pulsar_scenedb::Ass
     let Some(path) = cable.tile_path() else {
         return;
     };
-    helio_component::texture_assets::bind_texture(
+    helio_textures::texture_assets::bind_texture(
         &mut cable.tile_image,
         &path.to_string_lossy(),
         view,
@@ -170,7 +170,7 @@ pub fn bind_cable_texture(cable: &mut CableComponent, view: &pulsar_scenedb::Ass
 /// Registers the CableComponent texture asset binding with SceneDB.
 pub fn register_texture_binding() {
     pulsar_scenedb::register_binding::<CableComponent>(
-        helio_component::texture_assets::TEXTURE_ASSET_KIND,
+        helio_textures::texture_assets::TEXTURE_ASSET_KIND,
         bind_cable_texture,
     );
 }
