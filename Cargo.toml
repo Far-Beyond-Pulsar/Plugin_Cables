@@ -16,6 +16,7 @@ gpu = [
     "dep:cables_feature",
     "cables_component/gpu",
     "helio_component/gpu",
+    "helio_textures/gpu",
     "engine_backend/render",
 ]
 # The plugin as a library of its own, loaded by the editor from plugins/editor:
@@ -32,6 +33,7 @@ cables_component = { path = "component", default-features = false }
 cables_feature = { workspace = true, optional = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 pulsar_settings = { workspace = true }
 # The renderer config the cable settings go into.
 helio = { workspace = true, optional = true }

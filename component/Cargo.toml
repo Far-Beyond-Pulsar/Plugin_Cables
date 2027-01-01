@@ -27,7 +27,7 @@ helio-scene-join = { workspace = true, optional = true }
 helio-core = { workspace = true, optional = true }
 helio-feature-api = { workspace = true, optional = true }
 cables_feature = { workspace = true, optional = true }
-helio_component = { workspace = true }
+helio_textures = { workspace = true }
 pulsar_scene_model = { workspace = true }
 pulsar_air = { workspace = true }
 glam = { workspace = true, optional = true }
@@ -50,7 +50,7 @@ gpu = [
     "dep:cables_feature",
     "dep:glam",
     "dep:helio-feature-api",
-    "helio_component/gpu",
+    "helio_textures/gpu",
     "pulsar_scenedb/gpu",
     "pulsar_scene_model/gpu",
     "engine_backend/render",
