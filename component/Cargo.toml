@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Cable definition and connector components for pulsar.cables"
 
+[package.metadata.cargo-shear]
+# Named only by what the macros expand to.
+ignored = ["gpui", "ui_common"]
+
 [dependencies]
 gpui-ce = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }
