@@ -420,7 +420,6 @@ impl Stage {
     fn publish(&mut self, spans: &[CableSpan]) {
         self.spans = Some(Arc::new(CableSpans {
             spans: spans.to_vec(),
-            ..Default::default()
         }));
     }
 
