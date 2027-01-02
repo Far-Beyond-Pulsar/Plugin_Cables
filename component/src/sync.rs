@@ -567,10 +567,10 @@ mod tests {
 
         place(&world, objects[5], [4.0, 2.0, 3.0]);
         sync.update(&world, DVec3::ZERO);
-        let changed: Vec<usize> = (0..8)
+        let changed = (0..8)
             .filter(|&i| before.spans[i] != sync.spans.spans[i])
-            .collect();
-        assert_eq!(changed.len(), 1);
+            .count();
+        assert_eq!(changed, 1);
         assert_eq!(sync.pairs, 1);
         assert_as_paired(&sync, &world);
     }
