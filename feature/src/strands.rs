@@ -357,7 +357,6 @@ mod tests {
     fn published(spans: &[CableSpan]) -> Option<Arc<CableSpans>> {
         Some(Arc::new(CableSpans {
             spans: spans.to_vec(),
-            ..Default::default()
         }))
     }
 
