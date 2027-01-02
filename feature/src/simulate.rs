@@ -661,7 +661,7 @@ mod tests {
             id: 1,
             from: [key as f32, 0.0, 0.0],
             to: [key as f32, height, 0.0],
-            tube: key % 4 == 0,
+            tube: key.is_multiple_of(4),
             lanes: 1,
             mesh: None,
             windy: false,
@@ -672,7 +672,6 @@ mod tests {
         let mut upload = |spans: &[CableSpan]| {
             let payload = Some(Arc::new(CableSpans {
                 spans: spans.to_vec(),
-                ..Default::default()
             }));
             assert!(strands.update(payload, DVec3::ZERO, 65_536));
             let list = [strands.ribbons.as_slice(), &strands.tubes, &strands.meshed].concat();
